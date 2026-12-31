@@ -9,6 +9,7 @@ from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
     QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox,QListWidget)
 from panels import Panels
+from show_effects import ShowEffects,normalize_titles
 from timeline import Timeline,bounds,source_frame
 from playlist import project_playlist
 from PySide6.QtCore import QSignalBlocker
@@ -167,6 +168,7 @@ class Studio(QMainWindow):
         self.view_mode=QComboBox()
         self.view_mode.addItems(["Playlista","Timeline"])
         root.addWidget(self.view_mode)
+        self.show_fx=ShowEffects(self)
         self.timeline=Timeline(self,is_photo)
         outer.addWidget(self.timeline)
         self.timeline.hide()
@@ -437,6 +439,8 @@ class Studio(QMainWindow):
         result=warp(frame,self.matrix,self.size)
         if light is not None: result=cv.add(result,light)
         result=draw_layers(result,overlay_cache,elapsed,duration)
+        if self.mode=="media" and 0<=self.clip_index<len(self.clip_styles):
+            result=self.show_fx.composite(result,elapsed,duration)
         if preview_only: self.preview.set_frame(result)
         else: self.display(result)
         self.timeline.mark()
@@ -531,6 +535,7 @@ class Studio(QMainWindow):
             if playing and target is not None:
                 self.safe(lambda: self.start_item(target))
                 return
+        self.timeline.sync()
         self.say(f"Włączone pozycje: {len(self.included_rows())}/{len(self.playlist)}")
 
     def start_item(self,index):
@@ -704,7 +709,7 @@ class Studio(QMainWindow):
                 self.still_elapsed=max(0.,time.monotonic()-self.video_start)
                 self.timeline.mark()
                 total=self.photo_duration(self.clip_index)
-                if any(animated(t) for t in self.clip_styles[self.clip_index]["texts"]):
+                if self.show_fx.dynamic() or any(animated(t) for t in self.clip_styles[self.clip_index]["texts"]):
                     self.render(self.frame)
                 if self.still_elapsed>=total: self.advance_clip()
                 return
@@ -739,7 +744,7 @@ class Studio(QMainWindow):
             self.black(); self.say(f"Playlista zatrzymana: {e}")
 
     def snapshot(self):
-        return dict(version=1,guides=self.guide_settings,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),panel_sizes=self.panels.sizes(),screen_key=self.assigned_key or screen_key(self.target_screen()),
+        return dict(version=1,titles=normalize_titles(self.show_fx.titles),guides=self.guide_settings,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),panel_sizes=self.panels.sizes(),screen_key=self.assigned_key or screen_key(self.target_screen()),
             screen=self.screen.currentText(),resolution=list(self.resolution()),
             grid=[self.cols.value(),self.rows.value()],same_camera=self.same.isChecked(),
             ref=self.ref_path,cal=self.cal_path,ref_points=self.ref_view.points,
@@ -794,6 +799,9 @@ class Studio(QMainWindow):
                 self.asset.set_frame(rect if self.ref is not None else None)
             except (ValueError,TypeError,KeyError,cv.error) as e:
                 warnings.append(f"Nie przywrócono kalibracji: {e}")
+        self.show_fx.titles=normalize_titles(d.get("titles"))
+        self.show_fx.clear()
+        self.guide_settings=d.get("guides",{})
         self.view_mode.setCurrentIndex(1 if d.get("timeline")==1 else 0)
         self.timeline.zoom.setValue(int(d.get("zoom",42)))
         self.playlist=project_playlist(d)
@@ -813,7 +821,7 @@ class Studio(QMainWindow):
         self.require()
         path=QFileDialog.getSaveFileName(self,"Zapisz projekt","mapping.json","JSON (*.json)")[0]
         if not path: return
-        data=dict(version=1,guides=self.guide_settings,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),resolution=list(self.size),grid=[self.cols.value(),self.rows.value()],
+        data=dict(version=1,titles=normalize_titles(self.show_fx.titles),guides=self.guide_settings,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),resolution=list(self.size),grid=[self.cols.value(),self.rows.value()],
             ref=self.ref_path,cal=self.cal_path,media=self.media_path,ref_points=self.ref_view.points,
             cal_points=self.cal_quad.tolist(),screen=self.screen.currentText(),
             screen_key=screen_key(self.target_screen()),loop=self.loop.isChecked(),
@@ -843,6 +851,9 @@ class Studio(QMainWindow):
         _,self.known=pattern(*self.resolution(),self.cols.value(),self.rows.value())
         self.cal_view.set_frame(overlay(self.cal,self.known)); self.cal_view.points=d["cal_points"]; self.cal_view.update()
         self.calibrate()
+        self.show_fx.titles=normalize_titles(d.get("titles"))
+        self.show_fx.clear()
+        self.guide_settings=d.get("guides",{})
         self.view_mode.setCurrentIndex(1 if d.get("timeline")==1 else 0)
         self.timeline.zoom.setValue(int(d.get("zoom",42)))
         self.playlist=project_playlist(d)

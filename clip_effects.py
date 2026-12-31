@@ -87,7 +87,11 @@ def normalize_styles(raw,count):
         freeze=v.get("freeze")
         if type(freeze) is not int or not 0<=freeze<2**31: freeze=None
         reverse=freeze is None and v.get("reverse") is True
-        result.append(dict(**trims,freeze=freeze,reverse=reverse,speed=speed,photo_seconds=seconds,included=v.get("included",True) is not False,light=normalize_light(v.get("light")),
+        transition=v.get("transition","cut")
+        if transition not in ("cut","fade","black","in","out"): transition="cut"
+        ms=v.get("fade_ms",800)
+        if type(ms) is not int or not 50<=ms<=30000: ms=800
+        result.append(dict(transition=transition,fade_ms=ms,**trims,freeze=freeze,reverse=reverse,speed=speed,photo_seconds=seconds,included=v.get("included",True) is not False,light=normalize_light(v.get("light")),
                            texts=[normalize_text(t) for t in texts if isinstance(t,dict)] if isinstance(texts,list) else []))
     return result
 

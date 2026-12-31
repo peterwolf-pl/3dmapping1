@@ -1,4 +1,6 @@
 """Ripple sequence editor. Film trims use source frames, text spans use clip fractions."""
+from show_effects import TRANSITIONS
+from PySide6.QtWidgets import QCheckBox,QComboBox
 from copy import deepcopy
 from uuid import uuid4
 from pathlib import Path
@@ -78,12 +80,20 @@ class Track(QWidget):
             path=e.o.playlist[i]
             thumb=e.thumbs.get((path,s.get("freeze")),e.info[path][2])
             if thumb: p.drawPixmap(4+r.x(),28,thumb)
+            p.fillRect(r.left()+6,28,17,17,QColor("#14212a"))
+            p.setPen(QColor("#62ffba" if s.get("included",True) else "#ffffff"))
+            p.drawRect(r.left()+6,28,16,16)
+            if s.get("included",True):
+                p.drawLine(r.left()+9,36,r.left()+13,40)
+                p.drawLine(r.left()+13,40,r.left()+19,32)
             p.setPen(QColor("white"))
             prefix="STOP • " if s.get("freeze") is not None else "◀ " if s.get("reverse") else ""
             p.drawText(r.x()+53,45,prefix+Path(path).name)
             p.drawText(r.x()+53,65,f'{dur:.2f} s   {s.get("speed",1):g}×')
             p.setPen(QColor("#63ffd3" if i==e.o.queue.currentRow() else "#809bb0"))
             p.drawRect(r.adjusted(0,0,-1,-1))
+            if s.get("transition","cut")!="cut":
+                p.fillRect(r.right()-9,24,9,52,QColor("#e79b46"))
             p.restore()
             if r.width()>22:
                 p.fillRect(r.left()+2,40,3,18,QColor("#99cdd9"))
@@ -96,6 +106,12 @@ class Track(QWidget):
                     p.fillRect(box.right()-3,box.top()+4,2,18,QColor("#dbb8fa"))
                 p.setPen(QColor("white"))
                 p.drawText(box.adjusted(5,0,-4,0),Qt.AlignVCenter|Qt.TextSingleLine,"T   "+t["text"])
+        for j,title in enumerate(e.o.show_fx.titles):
+            box=e.title_rect(j)
+            p.fillRect(box,QColor("#197762"))
+            p.setPen(QColor("#ffffff" if j==e.title_index else "#68cfbd"))
+            p.drawRect(box.adjusted(0,0,-1,-1))
+            p.drawText(box.adjusted(5,0,-4,0),Qt.AlignVCenter|Qt.TextSingleLine,"T+  "+title["layer"]["text"])
         if self.drag:
             p.setPen(QColor("#ffe08a"))
             p.drawLine(self.cursor_x,0,self.cursor_x,self.height())
@@ -107,8 +123,22 @@ class Track(QWidget):
     def mousePressEvent(self,event):
         e=self.ed
         x,y=event.position().toTuple()
+        for idx in range(len(e.o.show_fx.titles)):
+            box=e.title_rect(idx)
+            if box.contains(int(x),int(y)):
+                e.title_index=idx
+                m=min(9,box.width()/3)
+                edge=-1 if x-box.left()<m else 1 if box.right()-x<m else 0
+                self.drag=(-1,idx,edge,x)
+                self.cursor_x=int(x)
+                self.update()
+                return
         i=e.at(x/e.zoom.value())
         if i is None: return
+        if 28<=y<=45 and 6<=x-e.rect(i).left()<=23:
+            item=e.o.queue.item(i)
+            item.setCheckState(Qt.Unchecked if item.checkState()==Qt.Checked else Qt.Checked)
+            return
         e.o.pause()
         e.o.queue.setCurrentRow(i)
         if y<24:
@@ -146,6 +176,13 @@ class Track(QWidget):
             self.cursor_x=int(event.position().x())
             self.update()
 
+    def mouseDoubleClickEvent(self,event):
+        for j in range(len(self.ed.o.show_fx.titles)):
+            if self.ed.title_rect(j).contains(event.pos()):
+                self.drag=None
+                self.ed.o.safe(lambda:self.ed.edit_title(j))
+                return
+
     def mouseReleaseEvent(self,event):
         self.scrubbing=False
         if not self.drag: return
@@ -182,6 +219,23 @@ class Timeline(QWidget):
         edits.addWidget(o.button("Duplikuj",self.duplicate))
         edits.addWidget(self.reverse_button)
         edits.addStretch()
+        self.title_index=-1
+        self.title_y=110
+        self.enabled=QCheckBox("Włączony")
+        self.enabled.clicked.connect(self.toggle)
+        edits.addWidget(self.enabled)
+        self.transition=QComboBox()
+        for code,name in TRANSITIONS.items(): self.transition.addItem(name,code)
+        self.fade=QDoubleSpinBox()
+        self.fade.setRange(.05,30)
+        self.fade.setSingleStep(.1)
+        self.fade.setSuffix(" s")
+        self.transition.currentIndexChanged.connect(self.change_transition)
+        self.fade.valueChanged.connect(self.change_transition)
+        edits.addWidget(self.transition)
+        edits.addWidget(self.fade)
+        edits.addWidget(o.button("+ Napis",self.edit_title))
+        edits.addWidget(o.button("Usuń napis",self.remove_title))
         self.speed=QDoubleSpinBox()
         self.speed.setRange(.1,8)
         self.speed.setSuffix(" ×")
@@ -227,6 +281,12 @@ class Timeline(QWidget):
         i=self.o.queue.currentRow()
         with QSignalBlocker(self.speed):
             valid=0<=i<len(self.o.playlist)
+            style=self.o.clip_styles[i] if valid else {}
+            for widget in (self.enabled,self.transition,self.fade): widget.setEnabled(valid)
+            self.enabled.setChecked(valid and style.get("included",True))
+            with QSignalBlocker(self.transition),QSignalBlocker(self.fade):
+                self.transition.setCurrentIndex(self.transition.findData(style.get("transition","cut")))
+                self.fade.setValue(style.get("fade_ms",800)/1000)
             movie=valid and not self.o.is_still(i)
             self.speed.setEnabled(movie)
             self.reverse_button.setEnabled(movie)
@@ -258,6 +318,9 @@ class Timeline(QWidget):
             self.clips.append((start,dur))
             start+=dur
             height=max(height,80+30*len(s["texts"]))
+        self.title_y=max(80,height-62,max((80+30*len(s["texts"]) for s in self.o.clip_styles),default=80))
+        height=max(height,self.title_y+30*len(self.o.show_fx.titles))
+        start=max([start]+[v["start"]+v["length"] for v in self.o.show_fx.titles])
         self.track.resize(min(16777215,max(self.scroll.viewport().width(),math.ceil(start*self.zoom.value())+25)),height)
         self.sync()
         self.mark()
@@ -325,6 +388,16 @@ class Timeline(QWidget):
             self.changed(i)
 
     def edit(self,i,j,edge,delta,drop):
+        if i==-1:
+            t=self.o.show_fx.titles[j]
+            if edge<0:
+                delta=max(-t["start"],min(t["length"]-.05,delta))
+                t["start"]+=delta
+                t["length"]-=delta
+            elif edge>0: t["length"]=max(.05,t["length"]+delta)
+            else: t["start"]=max(0,t["start"]+delta)
+            self.update_titles()
+            return
         o=self.o
         o.pause()
         s=o.clip_styles[i]
@@ -435,3 +508,69 @@ class Timeline(QWidget):
         o.clip_styles[i:i+1]=parts
         self.changed(selected)
         o.say(f"Stopklatka {n+1}. Ustaw czas tak jak dla zdjęcia.")
+
+    def duration(self,i):
+        if self.o.is_still(i): return self.o.photo_duration(i)
+        n,fps,_=self.probe(self.o.playlist[i])
+        style=self.o.clip_styles[i]
+        a,b=bounds(style,n)
+        return (b-a)/fps/style.get("speed",1) if b else 1.
+
+    def start_time(self,i):
+        if not self.isHidden() and i<len(self.clips): return self.clips[i][0]
+        return sum(self.duration(j) for j in range(i))
+
+    def toggle(self,checked):
+        row=self.o.queue.currentRow()
+        if row>=0:
+            self.o.queue.item(row).setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            self.sync()
+
+    def change_transition(self,*args):
+        row=self.o.queue.currentRow()
+        if row<0: return
+        self.o.clip_styles[row].update(transition=self.transition.currentData(),fade_ms=round(self.fade.value()*1000))
+        self.o.show_fx.clear()
+        self.track.update()
+        if self.o.H is not None and self.o.mode=="media" and self.o.frame is not None and not self.o.timer.isActive():
+            self.o.safe(lambda:self.o.render(self.o.frame,preview_only=True))
+
+    def title_rect(self,j):
+        title=self.o.show_fx.titles[j]
+        return QRect(round(title["start"]*self.zoom.value()),self.title_y+30*j,
+                     max(3,round(title["length"]*self.zoom.value())),26)
+
+    def update_titles(self):
+        o=self.o
+        o.show_fx.clear()
+        self.rebuild()
+        if o.H is not None and o.mode=="media" and o.frame is not None and not o.timer.isActive():
+            o.render(o.frame,preview_only=True)
+
+    def edit_title(self,j=None):
+        from effects_ui import TextDialog
+        from mapping import project
+        o=self.o
+        start=self.position
+        old=o.show_fx.titles[j] if j is not None else None
+        layer=old["layer"] if old else dict(space="projector",enter="fade",exit="fade")
+        corners=project(o.cal_quad,o.H) if o.H is not None else None
+        d=TextDialog([layer],o.frame,o,o.size,corners,standalone=True)
+        d.restore_guides(o.guide_settings)
+        if d.exec()!=d.DialogCode.Accepted: return
+        o.guide_settings=d.guide_settings()
+        layer=d.result_settings()[0]
+        if old is not None: old["layer"]=layer
+        else:
+            if o.timer.isActive(): start=self.position
+            o.show_fx.titles.append(dict(start=start,length=5.,layer=layer))
+            self.title_index=len(o.show_fx.titles)-1
+        self.update_titles()
+        if self.title_index>=0:
+            self.scroll.ensureVisible(self.title_rect(self.title_index).left(),self.title_rect(self.title_index).center().y())
+
+    def remove_title(self):
+        if 0<=self.title_index<len(self.o.show_fx.titles):
+            self.o.show_fx.titles.pop(self.title_index)
+            self.title_index=-1
+            self.update_titles()

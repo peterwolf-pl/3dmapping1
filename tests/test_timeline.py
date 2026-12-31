@@ -172,3 +172,80 @@ class SequenceTest(unittest.TestCase):
         self.assertEqual(o.clip_styles[0]["freeze"],0)
         self.assertTrue(o.is_still(0))
         self.assertEqual(o.clip_styles[1]["first"],0)
+
+    def test_timeline_toggle_and_blend(self):
+        e,o=self.e,self.o
+        path=o.playlist[-1]
+        new=path+"-white.png"
+        cv.imwrite(new,np.full((64,64,3),255,np.uint8))
+        o.playlist=[path,path,new]
+        o.clip_styles=normalize_styles(None,3)
+        o.refresh_queue(1)
+        e.enabled.click()
+        self.assertEqual(o.included_rows(),[0,2])
+        o.queue.setCurrentRow(0)
+        e.transition.setCurrentIndex(e.transition.findData("fade"))
+        e.fade.setValue(2)
+        o.H=np.eye(3)
+        o.cal_quad=np.float32([[0,0],[63,0],[63,63],[0,63]])
+        o.size=(64,64)
+        o.display=Mock()
+        o.open_output=Mock()
+        o.restart()
+        o.still_elapsed=4
+        o.render(o.frame)
+        self.assertAlmostEqual(o.display.call_args.args[0].mean(),128,delta=1)
+        o.restore_snapshot(o.snapshot())
+        self.assertEqual(o.clip_styles[0]["transition"],"fade")
+        self.assertEqual(o.clip_styles[0]["fade_ms"],2000)
+        self.assertEqual(o.included_rows(),[0,2])
+
+    def test_independent_title_across_cut(self):
+        from show_effects import normalize_titles
+        e,o=self.e,self.o
+        o.size=(640,360)
+        o.show_fx.titles=normalize_titles([dict(start=3,length=3,layer=dict(text="MKA",size=160,enter="hop",exit="fade"))])
+        o.clip_styles[0]["transition"]="black"
+        e.rebuild()
+        black=np.zeros((360,640,3),np.uint8)
+        o.clip_index=0
+        self.assertFalse(o.show_fx.composite(black,2,4).any())
+        before=o.show_fx.composite(black,4,4)
+        o.clip_index=1
+        after=o.show_fx.composite(black,0,5)
+        self.assertTrue(before.any())
+        np.testing.assert_array_equal(before,after)
+        self.assertFalse(o.show_fx.composite(black,2.1,5).any())
+        box=e.title_rect(0)
+        QTest.mousePress(e.track,Qt.LeftButton,pos=box.center())
+        QTest.mouseRelease(e.track,Qt.LeftButton,pos=box.center()+QPoint(42,0))
+        self.assertEqual(o.show_fx.titles[0]["start"],4)
+        state=o.snapshot()
+        o.show_fx.titles=[]
+        o.restore_snapshot(state)
+        self.assertEqual(o.show_fx.titles,state["titles"])
+
+    def test_black_in_out(self):
+        from show_effects import blend
+        img=np.full((2,2,3),200,np.uint8)
+        for style,prev,time in [("in","cut",.5),("out","cut",3.5),("black","cut",3.75),("cut","black",.25)]:
+            out=blend(img,time,4,dict(transition=style,fade_ms=1000),dict(transition=prev,fade_ms=1000),lambda:None)
+            self.assertEqual(out.mean(),100)
+
+    def test_title_dialog_and_inline_toggle(self):
+        from effects_ui import TextDialog
+        from PySide6.QtCore import QTimer
+        e,o=self.e,self.o
+        QTest.mouseClick(e.track,Qt.LeftButton,pos=QPoint(13,36))
+        self.assertEqual(o.included_rows(),[1])
+        def fill():
+            d=QApplication.activeModalWidget()
+            if isinstance(d,TextDialog):
+                d.text.setPlainText("Pokaz")
+                d.accept()
+        QTimer.singleShot(20,fill)
+        e.edit_title()
+        self.assertEqual(o.show_fx.titles[0]["layer"]["text"],"Pokaz")
+        self.assertEqual(o.show_fx.titles[0]["layer"]["space"],"projector")
+        e.remove_title()
+        self.assertFalse(o.show_fx.titles)

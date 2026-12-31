@@ -367,7 +367,7 @@ class Placement(QLabel):
         self.drag=None
 
 class TextDialog(QDialog):
-    def __init__(self,texts,frame,parent=None,output=(1920,1080),corners=None,light=None,playlist=None,styles=None,row=0):
+    def __init__(self,texts,frame,parent=None,output=(1920,1080),corners=None,light=None,playlist=None,styles=None,row=0,standalone=False):
         super().__init__(parent)
         self.setWindowTitle("Warstwy tekstowe wybranego filmu / zdjęcia")
         self.resize(820,740)
@@ -406,6 +406,10 @@ class TextDialog(QDialog):
         note=QLabel("Zmiany wspólnego bloku dotyczą wszystkich zaznaczonych plików.")
         note.setWordWrap(True)
         side.addWidget(note)
+        if standalone:
+            self.setWindowTitle("Niezależny napis na osi czasu")
+            for idx in range(side.count()):
+                side.itemAt(idx).widget().hide()
         self.anim={}
         for key,title in [("enter","Wejście"),("exit","Wyjście")]:
             side.addWidget(QLabel(title))
@@ -466,6 +470,9 @@ class TextDialog(QDialog):
         bar=QHBoxLayout(); root.addLayout(bar)
         for label,fn in [("Dodaj blok",self.add_layer),("Usuń blok",self.remove_layer),("↑",lambda:self.move(-1)),("↓",lambda:self.move(1))]:
             b=QPushButton(label); b.clicked.connect(lambda checked=False,f=fn:f()); bar.addWidget(b)
+        if standalone:
+            self.list.hide()
+            for idx in range(bar.count()): bar.itemAt(idx).widget().hide()
         self.panels.heading("Tekst i wygląd")
         self.editor=QFormLayout()
         self.editor.setRowWrapPolicy(QFormLayout.WrapLongRows)
@@ -473,6 +480,7 @@ class TextDialog(QDialog):
         self.space=QComboBox()
         self.space.addItem("Na materiale (mapping)","mapped")
         self.space.addItem("Cały ekran projektora","projector")
+        if standalone: self.space.removeItem(0)
         self.editor.addRow("Obszar",self.space)
         self.space.currentIndexChanged.connect(self.changed)
         self.text=QPlainTextEdit(); self.text.setMaximumHeight(80); self.editor.addRow("Tekst",self.text)
