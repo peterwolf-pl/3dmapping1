@@ -7,7 +7,8 @@ from PySide6.QtCore import Qt, QRectF, QTimer, Signal
 from PySide6.QtGui import QImage, QPainter, QColor, QPen, QPolygonF
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
-    QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox)
+    QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox,QListWidget)
+from playlist import next_index, project_playlist
 from mapping import pattern,quad,rectangle,estimate,rectified_size,rectify,output_matrix,warp,overlay,project,detect
 
 def read_image(path):
@@ -89,7 +90,7 @@ def screen_label(screen):
 class Studio(QMainWindow):
     def __init__(self,assigned_screen=None):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | 0.2")
+        self.setWindowTitle("3D Mapping Studio | 0.3")
         self.assigned_screen=assigned_screen
         self.assigned_key=screen_key(assigned_screen) if assigned_screen is not None else None
         self.connected=True
@@ -99,6 +100,8 @@ class Studio(QMainWindow):
         self.ref_path=self.cal_path=self.media_path=None
         self.cap=None; self.frame=None; self.mode="black"; self.loaded_screen=None
         self.fps=30.; self.video_start=0.; self.frame_index=-1
+        self.playlist=[]; self.clip_index=-1
+        self.still_elapsed=0.; self.finished=False
         self.size=(1920,1080); self.known={}
         self.out=Projector()
         self.timer=QTimer(self); self.timer.timeout.connect(self.tick)
@@ -126,7 +129,10 @@ class Studio(QMainWindow):
         self.screen.currentIndexChanged.connect(self.change_screen)
         self.same=QCheckBox("Ten sam nieruchomy aparat, identyczny kadr i rozdzielczość")
         self.same.setChecked(True); self.same.toggled.connect(self.invalidate)
-        self.loop=QCheckBox("Zapętl film"); self.loop.setChecked(True)
+        self.loop=QCheckBox("Zapętl całą playlistę"); self.loop.setChecked(True)
+        self.still_seconds=QSpinBox(); self.still_seconds.setRange(1,3600); self.still_seconds.setValue(5)
+        self.queue=QListWidget(); self.queue.setMinimumHeight(85); self.queue.setMaximumHeight(145)
+        self.queue.itemDoubleClicked.connect(lambda item: self.safe(self.play_selected))
         self.status=QLabel("1. Wybierz ekran i rozdzielczość projektora."); self.status.setWordWrap(True)
         self.status.setStyleSheet("color:#00e3b2;padding:8px")
         self.tabs=QTabWidget()
@@ -149,9 +155,17 @@ class Studio(QMainWindow):
         root.addWidget(QLabel("Zaznacz 4 narożniki: lewy górny, prawy górny, prawy dolny, lewy dolny. Prawy klik cofa."))
         root.addWidget(self.tabs,1)
         bar=QHBoxLayout(); root.addLayout(bar)
-        for title,fn in [("Eksport PNG referencji",self.export_ref),("Wczytaj PNG / JPG / MP4 / MOV",self.load_media),("Pokaż zdjęcie",self.show_ref),("Odtwórz",self.play),("Pauza",self.pause)]:
+        for title,fn in [("Eksport PNG referencji",self.export_ref),("Dodaj pliki do playlisty",self.load_media),("Pokaż zdjęcie",self.show_ref),("Odtwórz",self.play),("Pauza",self.pause)]:
             bar.addWidget(self.button(title,fn))
         bar.addWidget(self.loop)
+        root.addWidget(self.queue)
+        bar=QHBoxLayout(); root.addLayout(bar)
+        for title,fn in [("Odtwórz zaznaczony",self.play_selected),("Od początku",self.restart),
+                         ("Poprzedni",lambda: self.step(-1)),("Następny",lambda: self.step(1)),
+                         ("↑",lambda: self.move_selected(-1)),("↓",lambda: self.move_selected(1)),
+                         ("Usuń zaznaczony",self.remove_selected),("Wyczyść listę",self.clear_playlist)]:
+            bar.addWidget(self.button(title,fn))
+        bar.addWidget(QLabel("Zdjęcia (s)")); bar.addWidget(self.still_seconds)
         bar=QHBoxLayout(); root.addLayout(bar)
         bar.addWidget(self.button("Zapisz projekt JSON",self.save_project)); bar.addWidget(self.button("Otwórz projekt JSON",self.load_project))
         root.addWidget(self.status)
@@ -323,66 +337,143 @@ class Studio(QMainWindow):
         self.timer.stop()
         if self.cap is not None: self.cap.release()
         self.cap=None
+    def refresh_queue(self,selected=None):
+        row=self.queue.currentRow() if selected is None else selected
+        self.queue.clear()
+        for i,path in enumerate(self.playlist):
+            marker="▶ " if i==self.clip_index else "   "
+            self.queue.addItem(f"{marker}{i+1:02d}  {Path(path).name()}")
+            self.queue.item(i).setToolTip(path)
+        if self.playlist: self.queue.setCurrentRow(max(0,min(row,len(self.playlist)-1)))
+
     def set_media(self,path):
-        self.release(); self.media_path=None; self.frame=None
+        # Open the replacement before releasing the previous decoder.
+        cap=None; fps=30.
         if Path(path).suffix.lower() in (".png",".jpg",".jpeg",".bmp",".webp",".tif",".tiff"):
-            self.frame=read_image(path)
+            frame=read_image(path)
         else:
             cap=cv.VideoCapture(str(path))
             ok,frame=cap.read()
-            if not ok:
-                cap.release(); raise ValueError("Nie można odczytać filmu. Użyj MP4 H.264.")
-            self.cap=cap; self.frame=frame; fps=cap.get(cv.CAP_PROP_FPS)
-            self.fps=fps if np.isfinite(fps) and 1<=fps<=240 else 30.
-            self.frame_index=0
-        self.media_path=path; self.asset.set_frame(self.frame)
+            if not ok or frame is None:
+                cap.release(); raise ValueError(f"Nie można odczytać: {Path(path).name()}. Użyj MP4 H.264.")
+            rate=cap.get(cv.CAP_PROP_FPS)
+            fps=rate if np.isfinite(rate) and 1<=rate<=240 else 30.
+        self.release()
+        self.cap=cap; self.frame=frame; self.fps=fps; self.frame_index=0
+        self.still_elapsed=0.; self.finished=False
+        self.media_path=path; self.asset.set_frame(frame)
+
+    def select_clip(self,index):
+        if not 0<=index<len(self.playlist): raise ValueError("Brak animacji na playliście.")
+        self.set_media(self.playlist[index]); self.clip_index=index
+        self.refresh_queue(index)
+
     def load_media(self):
-        path=self.choose("Materiał projekcji","Media (*.jpg *.jpeg *.png *.bmp *.webp *.mp4 *.mov *.avi *.mkv *.webm)")
-        if not path: return
-        self.black(); self.set_media(path); self.tabs.setCurrentWidget(self.asset)
-        if self.rectified is not None:
-            h,w=self.frame.shape[:2]; rh,rw=self.rectified.shape[:2]
-            if abs((w/h)/(rw/rh)-1)>.02: self.say("Uwaga: inne proporcje materiału. Obraz zostanie rozciągnięty do obiektu. Najlepiej użyj eksportowanego szablonu.")
-            else: self.say("Materiał gotowy. Odtwórz na projektorze.")
+        paths,_=QFileDialog.getOpenFileNames(self,"Dodaj animacje lub zdjęcia","",
+            "Media (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff *.mp4 *.mov *.avi *.mkv *.webm *.gif)")
+        if not paths: return
+        was_empty=not self.playlist
+        self.playlist.extend(paths)
+        self.refresh_queue(len(self.playlist)-len(paths))
+        if was_empty:
+            self.black(); self.select_clip(0); self.tabs.setCurrentWidget(self.asset)
+        self.say(f"Playlista: {len(self.playlist)} plików. Kolejność można zmieniać strzałkami.")
+
+    def move_selected(self,delta):
+        i=self.queue.currentRow(); j=i+delta
+        if not (0<=i<len(self.playlist) and 0<=j<len(self.playlist)): return
+        self.playlist[i],self.playlist[j]=self.playlist[j],self.playlist[i]
+        if self.clip_index==i: self.clip_index=j
+        elif self.clip_index==j: self.clip_index=i
+        self.refresh_queue(j)
+
+    def remove_selected(self):
+        i=self.queue.currentRow()
+        if not 0<=i<len(self.playlist): return
+        if i==self.clip_index:
+            self.black(); self.release(); self.media_path=None; self.frame=None; self.clip_index=-1
+            self.asset.set_frame(None)
+        elif i<self.clip_index: self.clip_index-=1
+        self.playlist.pop(i)
+        self.refresh_queue(i)
+        self.say(f"Playlista: {len(self.playlist)} plików.")
+
+    def clear_playlist(self):
+        self.black(); self.release()
+        self.playlist=[]; self.clip_index=-1; self.frame=None; self.media_path=None
+        self.asset.set_frame(None); self.refresh_queue()
+
+    def play_selected(self):
+        self.require()
+        self.select_clip(self.queue.currentRow()); self.play()
+
+    def step(self,delta):
+        self.require()
+        if not self.playlist: raise ValueError("Dodaj animacje do playlisty.")
+        index=(self.clip_index+delta)%len(self.playlist) if self.clip_index>=0 else 0
+        self.select_clip(index); self.play()
+
     def prepare_restart(self):
         self.require(); self.target_screen()
-        if self.frame is None: raise ValueError("Wczytaj materiał do odtwarzania.")
-        self.pause()
-        if self.cap is not None:
-            if not self.cap.set(cv.CAP_PROP_POS_FRAMES,0):
-                raise ValueError("Nie można przewinąć filmu do początku.")
-            ok,frame=self.cap.read()
-            if not ok: raise ValueError("Nie można odczytać pierwszej klatki.")
-            self.frame=frame; self.frame_index=0
+        if not self.playlist: raise ValueError("Wczytaj materiał do odtwarzania.")
+        self.select_clip(0)
         if not self.out.isVisible(): self.open_output()
+
+    def restart(self):
+        self.prepare_restart(); self.play()
+
     def play(self,epoch=None):
         self.require()
-        if self.frame is None: raise ValueError("Wczytaj materiał do odtwarzania.")
+        if self.timer.isActive() and self.mode=="media": return
+        if not self.playlist: raise ValueError("Dodaj animacje do playlisty.")
+        if self.frame is None or self.clip_index<0 or self.finished:
+            self.select_clip(0)
         self.mode="media"; self.render(self.frame); self.tabs.setCurrentWidget(self.preview)
-        if self.cap is not None:
-            self.video_start=(time.monotonic() if epoch is None else epoch)-self.frame_index/self.fps
-            self.timer.start(max(5,round(500/self.fps)))
-    def pause(self): self.timer.stop()
+        now=time.monotonic() if epoch is None else epoch
+        self.video_start=now-(self.frame_index/self.fps if self.cap is not None else self.still_elapsed)
+        self.timer.start(max(5,round(500/self.fps)) if self.cap is not None else 50)
+        self.say(f"Odtwarzanie {self.clip_index+1}/{len(self.playlist)}: {Path(self.media_path).name()}")
+
+    def pause(self):
+        if self.timer.isActive() and self.mode=="media" and self.cap is None:
+            self.still_elapsed=max(0.,time.monotonic()-self.video_start)
+        self.timer.stop()
+
+    def advance_clip(self):
+        index=next_index(self.clip_index,len(self.playlist),self.loop.isChecked())
+        if index is None:
+            self.timer.stop(); self.finished=True
+            self.say("Koniec playlisty. Ostatnia klatka pozostaje na ekranie."); return
+        self.select_clip(index)
+        self.play()
+
     def tick(self):
-        if self.cap is None or self.mode!="media" or self.H is None: self.timer.stop(); return
-        desired=int((time.monotonic()-self.video_start)*self.fps)
-        if desired<=self.frame_index: return
-        if desired-self.frame_index>8:
-            self.cap.set(cv.CAP_PROP_POS_FRAMES,desired); self.frame_index=desired-1
-        ok=True; frame=None
-        while self.frame_index<desired:
-            ok,frame=self.cap.read()
-            if not ok: break
-            self.frame_index+=1
-        if not ok:
-            if not self.loop.isChecked(): self.timer.stop(); return
-            self.cap.set(cv.CAP_PROP_POS_FRAMES,0); ok,frame=self.cap.read()
-            if not ok: self.timer.stop(); return
-            self.frame_index=0; self.video_start=time.monotonic()
-        if frame is not None:
-            self.frame=frame
-            try: self.render(frame)
-            except (ValueError,cv.error) as e: self.black(); self.say(str(e))
+        if self.mode!="media" or self.H is None: self.timer.stop(); return
+        try:
+            if self.cap is None:
+                if time.monotonic()-self.video_start>=self.still_seconds.value(): self.advance_clip()
+                return
+            desired=int((time.monotonic()-self.video_start)*self.fps)
+            if desired<=self.frame_index: return
+            total=self.cap.get(cv.CAP_PROP_FRAME_COUNT)
+            if np.isfinite(total) and total>0 and desired>=int(total):
+                if self.frame_index>=int(total)-1:
+                    self.advance_clip(); return
+                desired=int(total)-1
+            if desired-self.frame_index>8:
+                if self.cap.set(cv.CAP_PROP_POS_FRAMES,desired): self.frame_index=desired-1
+                else: desired=self.frame_index+8
+            frame=None
+            while self.frame_index<desired:
+                ok,frame=self.cap.read()
+                if not ok:
+                    self.advance_clip(); return
+                self.frame_index+=1
+            if frame is not None:
+                self.frame=frame; self.render(frame)
+        except (ValueError,OSError,cv.error,RuntimeError) as e:
+            self.black(); self.say(f"Playlista zatrzymana: {e}")
+
     def save_project(self):
         self.require()
         path=QFileDialog.getSaveFileName(self,"Zapisz projekt","mapping.json","JSON (*.json)")[0]
@@ -390,7 +481,8 @@ class Studio(QMainWindow):
         data=dict(version=1,resolution=list(self.size),grid=[self.cols.value(),self.rows.value()],
             ref=self.ref_path,cal=self.cal_path,media=self.media_path,ref_points=self.ref_view.points,
             cal_points=self.cal_quad.tolist(),screen=self.screen.currentText(),
-            screen_key=screen_key(self.target_screen()),loop=self.loop.isChecked())
+            screen_key=screen_key(self.target_screen()),loop=self.loop.isChecked(),
+            playlist=self.playlist,still_seconds=self.still_seconds.value())
         Path(path).write_text(json.dumps(data,indent=2),encoding="utf-8")
     def load_project(self):
         path=self.choose("Otwórz projekt","JSON (*.json)")
@@ -402,9 +494,10 @@ class Studio(QMainWindow):
                 raise ValueError("Projekt zapisano dla innego ekranu lub konfiguracji. Wykonaj nową kalibrację.")
             if d.get("screen_key") is None and d.get("screen")!=self.screen.currentText():
                 raise ValueError("Starszy projekt: wybierz kartę odpowiadającą pierwotnemu ekranowi.")
-        self.release(); self.media_path=None; self.frame=None
+        self.clear_playlist()
         self.invalidate()
         self.loop.setChecked(d.get("loop",True))
+        self.still_seconds.setValue(d.get("still_seconds",5))
         self.w.setValue(d["resolution"][0]); self.h.setValue(d["resolution"][1])
         self.cols.setValue(d["grid"][0]); self.rows.setValue(d["grid"][1])
         i=self.screen.findText(d["screen"])
@@ -415,7 +508,9 @@ class Studio(QMainWindow):
         _,self.known=pattern(*self.resolution(),self.cols.value(),self.rows.value())
         self.cal_view.set_frame(overlay(self.cal,self.known)); self.cal_view.points=d["cal_points"]; self.cal_view.update()
         self.calibrate()
-        if d.get("media"): self.set_media(d["media"])
+        self.playlist=project_playlist(d)
+        self.refresh_queue(0)
+        if self.playlist: self.select_clip(0)
         self.say("Projekt odtworzony. Sprawdź ustawienia ekranu i obrys przed projekcją.")
     def closeEvent(self,event):
         self.release(); self.out.close(); event.accept()
@@ -424,7 +519,7 @@ class MultiStudio(QMainWindow):
     """One independent Studio and one borderless output per physical display."""
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | Multi Output 0.2")
+        self.setWindowTitle("3D Mapping Studio | Multi Output 0.3")
         self.resize(1350,900)
         self.outputs=[]
         self.picker_screens=[]
@@ -519,7 +614,7 @@ class MultiStudio(QMainWindow):
         self.status.setText("Odtwarzanie wstrzymane na wszystkich wyjściach.")
 
     def play_all(self):
-        ready=[o for o in self.active() if o.H is not None and o.frame is not None]
+        ready=[o for o in self.active() if o.H is not None and o.playlist]
         if not ready:
             self.status.setText("Brak skalibrowanych wyjść z materiałem."); return
         try:
