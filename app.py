@@ -93,7 +93,7 @@ def screen_label(screen):
 class Studio(QMainWindow):
     def __init__(self,assigned_screen=None):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | 0.5")
+        self.setWindowTitle("3D Mapping Studio | 0.6")
         self.assigned_screen=assigned_screen
         self.assigned_key=screen_key(assigned_screen) if assigned_screen is not None else None
         self.connected=True
@@ -327,22 +327,24 @@ class Studio(QMainWindow):
         if not self.out.isVisible(): self.open_output()
         h,w=frame.shape[:2]
         self.matrix=output_matrix(self.H,self.cal_quad,(w,h))
-        light=None
+        light=overlay_cache=None
         if self.mode=="media" and 0<=self.clip_index<len(self.clip_styles):
             style=self.clip_styles[self.clip_index]
             corners=project(self.cal_quad,self.H)
             key=(self.size,(w,h),tuple(corners.ravel()),json.dumps(style,sort_keys=True))
             if key!=self.effect_key:
                 self.text_cache=make_text_overlay((w,h),style["texts"])
+                self.projector_cache=make_text_overlay(self.size,style["texts"],"projector")
                 self.light_cache=build_light(self.size,corners,style["light"],self.matrix,(w,h)) if style["light"]["enabled"] else None
                 self.effect_key=key
             frame=apply_text_overlay(frame,self.text_cache)
+            overlay_cache=self.projector_cache
             light=self.light_cache
         result=warp(frame,self.matrix,self.size)
         if light is not None: result=cv.add(result,light)
-        self.display(result)
+        self.display(apply_text_overlay(result,overlay_cache))
     def clear_effect_cache(self):
-        self.effect_key=self.light_cache=self.text_cache=None
+        self.projector_cache=self.effect_key=self.light_cache=self.text_cache=None
     def effects_changed(self,row):
         self.clear_effect_cache(); self.refresh_queue(row)
         if self.mode=="media" and self.frame is not None and self.out.isVisible(): self.render(self.frame)
@@ -370,7 +372,8 @@ class Studio(QMainWindow):
                     ok,frame=cap.read()
                     if not ok: frame=None
                 finally: cap.release()
-        d=TextDialog(self.clip_styles[row]["texts"],frame,self)
+        corners=project(self.cal_quad,self.H) if self.H is not None else None
+        d=TextDialog(self.clip_styles[row]["texts"],frame,self,self.size,corners,self.clip_styles[row]["light"])
         if d.exec()!=d.DialogCode.Accepted: return
         self.clip_styles[row]["texts"]=d.result_settings()
         self.effects_changed(row)
@@ -651,7 +654,7 @@ class MultiStudio(QMainWindow):
     """One independent Studio and one borderless output per physical display."""
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | Multi Output 0.5")
+        self.setWindowTitle("3D Mapping Studio | Multi Output 0.6")
         self.resize(1350,900)
         self.outputs=[]
         self.picker_screens=[]
@@ -861,3 +864,4 @@ if __name__=="__main__":
     app=QApplication(sys.argv)
     win=MultiStudio(); win.show()
     sys.exit(app.exec())
+

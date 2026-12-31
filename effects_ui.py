@@ -1,4 +1,8 @@
 """Qt editors and cached source-space text rasterization."""
+import math
+from PySide6.QtWidgets import QDoubleSpinBox, QScrollArea, QWidget
+from PySide6.QtCore import QPointF
+from PySide6.QtGui import QTransform, QPen
 from pathlib import Path
 import cv2 as cv
 import numpy as np
@@ -126,9 +130,17 @@ class LightDialog(QDialog):
             QMessageBox.warning(self,"Oświetlenie","Zaznacz co najmniej jedną pozycję."); return
         super().accept()
 
-def make_text_overlay(size,texts):
+def box(t,w,h):
+    return QRectF(t["x"]*w/100,t["y"]*h/100,t["width"]*w/100,t["height"]*h/100)
+
+def rotation(rect,angle):
+    center=rect.center()
+    return QTransform().translate(center.x(),center.y()).rotate(angle).translate(-center.x(),-center.y())
+
+def make_text_overlay(size,texts,space="mapped"):
     """Render text once into a transparent source-space canvas, then cache its occupied ROI."""
     w,h=size
+    texts=[t for t in texts if t.get("space","mapped")==space]
     if not texts: return None
     image=QImage(w,h,QImage.Format.Format_RGBA8888); image.fill(Qt.GlobalColor.transparent)
     p=QPainter(image)
@@ -138,9 +150,10 @@ def make_text_overlay(size,texts):
         for raw in texts:
             t=normalize_text(raw)
             if not t["text"]: continue
-            x,y=t["x"]*w/100,t["y"]*h/100
-            rect=QRectF(x,y,min(t["width"]*w/100,w-x),min(t["height"]*h/100,h-y))
-            p.save(); p.setClipRect(rect)
+            rect=box(t,w,h)
+            p.save()
+            p.setTransform(rotation(rect,t["rotation"]))
+            p.setClipRect(rect)
             if t["background"]:
                 c=QColor(t["bg_color"]); c.setAlphaF(t["bg_opacity"]/100); p.fillRect(rect,c)
             font=QFont(t["font"]); font.setPixelSize(max(1,round(t["size"]*h/1080)))
@@ -167,22 +180,118 @@ def apply_text_overlay(frame,cache):
     roi[:]=np.rint(roi.astype(np.float32)*inv+fg).clip(0,255).astype(np.uint8)
     return out
 
+class Placement(QLabel):
+    def __init__(self,editor):
+        super().__init__()
+        self.editor=editor
+        self.drag=None
+        self.setMouseTracking(True)
+
+    def geometry_for_layer(self):
+        e=self.editor
+        if not 0<=e.index<len(e.layers): return None
+        t=e.layers[e.index]
+        r=box(t,self.width(),self.height())
+        transform=rotation(r,t["rotation"])
+        handle=QPointF(r.center().x(),r.top()+9)
+        return r,transform,transform.map(handle)
+
+    def paintEvent(self,event):
+        super().paintEvent(event)
+        g=self.geometry_for_layer()
+        if not g: return
+        r,tr,handle=g
+        p=QPainter(self)
+        p.setPen(QPen(QColor("#00ffc0"),1.5))
+        p.setTransform(tr)
+        p.drawRect(r)
+        p.resetTransform()
+        p.setBrush(QColor("#123839"))
+        p.drawEllipse(handle,6,6)
+        corner=tr.map(r.bottomRight())
+        p.drawRect(QRectF(corner.x()-5,corner.y()-5,10,10))
+        p.end()
+
+    def mousePressEvent(self,event):
+        g=self.geometry_for_layer()
+        if not g: return
+        r,tr,handle=g
+        point=event.position()
+        turning=(point-handle).manhattanLength()<12 or event.button()==Qt.MouseButton.RightButton
+        resizing=not turning and (point-tr.map(r.bottomRight())).manhattanLength()<12
+        if not resizing and not turning and not r.contains(tr.inverted()[0].map(point)): return
+        self.drag=(point,r,dict(self.editor.layers[self.editor.index]),turning,resizing)
+
+    def mouseMoveEvent(self,event):
+        if not self.drag: return
+        start,r,t,turning,resizing=self.drag
+        point=event.position()
+        e=self.editor
+        if resizing:
+            local=QTransform().rotate(-t["rotation"]).map(point-start)
+            e.loading=True
+            for key,delta,total in (("width",local.x(),self.width()),("height",local.y(),self.height())):
+                e.spins[key].setValue(round(t[key]+100*delta/total))
+            dw=(e.spins["width"].value()-t["width"])*self.width()/100
+            dh=(e.spins["height"].value()-t["height"])*self.height()/100
+            shift=QTransform().rotate(t["rotation"]).map(QPointF(dw,dh))-QPointF(dw,dh)
+            e.spins["x"].setValue(t["x"]+50*shift.x()/self.width())
+            e.spins["y"].setValue(t["y"]+50*shift.y()/self.height())
+            e.loading=False
+            e.changed()
+        elif turning:
+            def angle(pt):
+                d=pt-r.center()
+                return math.degrees(math.atan2(d.y(),d.x()))
+            e.spins["rotation"].setValue(round((t["rotation"]+angle(point)-angle(start)+180)%360-180))
+        else:
+            e.loading=True
+            e.spins["x"].setValue(t["x"]+100*(point-start).x()/self.width())
+            e.spins["y"].setValue(t["y"]+100*(point-start).y()/self.height())
+            e.loading=False
+            e.changed()
+
+    def mouseReleaseEvent(self,event):
+        self.drag=None
+
 class TextDialog(QDialog):
-    def __init__(self,texts,frame,parent=None):
+    def __init__(self,texts,frame,parent=None,output=(1920,1080),corners=None,light=None):
         super().__init__(parent)
         self.setWindowTitle("Warstwy tekstowe wybranego filmu / zdjęcia")
         self.resize(820,740)
         self.layers=[normalize_text(t) for t in texts]; self.index=-1; self.loading=False
         if frame is None: frame=np.full((720,1280,3),38,np.uint8)
-        h,w=frame.shape[:2]; self.preview_frame=cv.resize(frame,scaled_size((w,h),650,300),interpolation=cv.INTER_AREA)
+        h,w=frame.shape[:2]
+        self.preview_frame=cv.resize(frame,scaled_size((w,h),680,370),interpolation=cv.INTER_AREA)
+        ow,oh=scaled_size(output,680,370)
+        self.raster=(ow,oh)
+        self.target=None
+        self.light=None
+        if corners is not None:
+            self.target=np.float32(corners)*np.float32([ow/output[0],oh/output[1]])
+            if light and light.get("enabled"):
+                settings=dict(light,guard=round(light["guard"]*ow/output[0]))
+                self.light=build_light(self.raster,self.target,settings)
         root=QVBoxLayout(self)
-        self.preview=QLabel(); self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter); root.addWidget(self.preview)
-        root.addWidget(QLabel("Pozycje i wymiary w % kadru. Rozmiar fontu w pikselach względem wysokości 1080 px."))
+        self.preview=Placement(self)
+        root.addWidget(self.preview,0,Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(QLabel("Przeciągnij ramkę. Kółko lub prawy przycisk obraca blok. Kwadrat zmienia jego rozmiar."))
+        if corners is None: root.addWidget(QLabel("Brak kalibracji. Podgląd projektora ma czarne tło."))
         self.list=QListWidget(); self.list.setMaximumHeight(90); root.addWidget(self.list)
         bar=QHBoxLayout(); root.addLayout(bar)
         for label,fn in [("Dodaj blok",self.add_layer),("Usuń blok",self.remove_layer),("↑",lambda:self.move(-1)),("↓",lambda:self.move(1))]:
             b=QPushButton(label); b.clicked.connect(lambda checked=False,f=fn:f()); bar.addWidget(b)
-        self.editor=QFormLayout(); root.addLayout(self.editor)
+        scroll=QScrollArea()
+        scroll.setWidgetResizable(True)
+        fields=QWidget()
+        self.editor=QFormLayout(fields)
+        scroll.setWidget(fields)
+        root.addWidget(scroll,1)
+        self.space=QComboBox()
+        self.space.addItem("Na materiale (mapping)","mapped")
+        self.space.addItem("Cały ekran projektora","projector")
+        self.editor.addRow("Obszar",self.space)
+        self.space.currentIndexChanged.connect(self.changed)
         self.text=QPlainTextEdit(); self.text.setMaximumHeight(80); self.editor.addRow("Tekst",self.text)
         self.font=QFontComboBox(); self.editor.addRow("Font",self.font)
         self.colors={}
@@ -192,9 +301,15 @@ class TextDialog(QDialog):
             self.editor.addRow(label,b)
         self.spins={}
         for k,label,lo,hi,suffix in (("size","Rozmiar fontu",8,400," px"),("opacity","Krycie tekstu",0,100,"%"),
-            ("x","Pozycja X",0,99,"%"),("y","Pozycja Y",0,99,"%"),("width","Szerokość bloku",1,100,"%"),
+            ("rotation","Obrót",-360,360,"°"),("x","Pozycja X",-100,100,"%"),("y","Pozycja Y",-100,100,"%"),("width","Szerokość bloku",1,100,"%"),
             ("height","Wysokość bloku",1,100,"%"),("bg_opacity","Krycie tła",0,100,"%")):
-            b=spin(lo,hi,default_text()[k],suffix); self.spins[k]=b; self.editor.addRow(label,b)
+            if k in ("x","y"):
+                b=QDoubleSpinBox()
+                b.setRange(lo,hi)
+                b.setSingleStep(.1)
+                b.setSuffix(suffix)
+            else: b=spin(lo,hi,default_text()[k],suffix)
+            self.spins[k]=b; self.editor.addRow(label,b)
             b.valueChanged.connect(self.changed)
         self.align=QComboBox()
         for code,label in (("left","Lewo"),("center","Środek"),("right","Prawo")): self.align.addItem(label,code)
@@ -219,9 +334,10 @@ class TextDialog(QDialog):
     def select(self,i):
         if self.loading: return
         self.index=i; valid=0<=i<len(self.layers); self.loading=True
-        for b in [self.text,self.font,self.align,*self.colors.values(),*self.spins.values(),*self.checks.values()]: b.setEnabled(valid)
+        for b in [self.space,self.text,self.font,self.align,*self.colors.values(),*self.spins.values(),*self.checks.values()]: b.setEnabled(valid)
         if valid:
             t=self.layers[i]; self.text.setPlainText(t["text"]); self.font.setCurrentFont(QFont(t["font"]))
+            self.space.setCurrentIndex(self.space.findData(t["space"]))
             self.align.setCurrentIndex(self.align.findData(t["align"]))
             for k,b in self.colors.items(): color_button(b,t[k])
             for k,b in self.spins.items(): b.setValue(t[k])
@@ -229,7 +345,7 @@ class TextDialog(QDialog):
         self.loading=False; self.update_preview()
     def changed(self,*args):
         if self.loading or not 0<=self.index<len(self.layers): return
-        t=normalize_text(dict(text=self.text.toPlainText(),font=self.font.currentFont().family(),align=self.align.currentData(),
+        t=normalize_text(dict(space=self.space.currentData(),text=self.text.toPlainText(),font=self.font.currentFont().family(),align=self.align.currentData(),
             **{k:b.text() for k,b in self.colors.items()},**{k:b.value() for k,b in self.spins.items()},
             **{k:b.isChecked() for k,b in self.checks.items()}))
         self.layers[self.index]=t
@@ -246,5 +362,18 @@ class TextDialog(QDialog):
             self.layers[i],self.layers[j]=self.layers[j],self.layers[i]; self.refresh(j)
     def update_preview(self):
         h,w=self.preview_frame.shape[:2]
-        self.preview.setPixmap(pixmap(apply_text_overlay(self.preview_frame,make_text_overlay((w,h),self.layers))))
+        image=apply_text_overlay(self.preview_frame,make_text_overlay((w,h),self.layers))
+        if self.index>=0 and self.layers[self.index]["space"]=="projector":
+            ow,oh=self.raster
+            if self.target is None:
+                image=np.zeros((oh,ow,3),np.uint8)
+            else:
+                src=np.float32([[0,0],[w-1,0],[w-1,h-1],[0,h-1]])
+                matrix=cv.getPerspectiveTransform(src,self.target)
+                image=cv.warpPerspective(image,matrix,self.raster)
+                if self.light is not None: image=cv.add(image,self.light)
+            image=apply_text_overlay(image,make_text_overlay(self.raster,self.layers,"projector"))
+        self.preview.setFixedSize(image.shape[1],image.shape[0])
+        self.preview.setPixmap(pixmap(image))
     def result_settings(self): return [dict(t) for t in self.layers]
+

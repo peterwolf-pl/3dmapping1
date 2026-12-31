@@ -11,7 +11,7 @@ def default_light():
 
 def default_text():
     return dict(text="Twój tekst",font="Arial",size=48,color="#ffffff",opacity=100,
-                x=10,y=75,width=80,height=20,align="center",bold=False,italic=False,
+                space="mapped",rotation=0,x=10,y=75,width=80,height=20,align="center",bold=False,italic=False,
                 background=False,bg_color="#000000",bg_opacity=50)
 
 def default_style(): return dict(light=default_light(),texts=[])
@@ -36,9 +36,15 @@ def normalize_light(raw):
 
 def normalize_text(raw):
     d=sanitize(raw,default_text(),("color","bg_color"),
-        (("size",8,400),("opacity",0,100),("x",0,99),("y",0,99),("width",1,100),
+        (("size",8,400),("opacity",0,100),("rotation",-360,360),("width",1,100),
          ("height",1,100),("bg_opacity",0,100)),("bold","italic","background"))
     if isinstance(raw,dict):
+        if raw.get("space")=="projector": d["space"]="projector"
+        for k in ("x","y"):
+            try:
+                value=float(raw.get(k,d[k]))
+                if math.isfinite(value): d[k]=round(max(-100,min(100,value)),2)
+            except (TypeError,ValueError,OverflowError): pass
         for k,limit in (("text",10000),("font",200)):
             if isinstance(raw.get(k),str): d[k]=raw[k][:limit]
         if raw.get("align") in ("left","center","right"): d["align"]=raw["align"]
@@ -99,3 +105,4 @@ def build_light(size,corners,effect,matrix=None,source_size=None):
         out[:,:,k]=np.rint(v).clip(0,255).astype(np.uint8)
     out[mask>0]=0
     return out
+
