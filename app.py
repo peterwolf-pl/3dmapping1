@@ -8,7 +8,8 @@ from PySide6.QtGui import QImage, QPainter, QColor, QPen, QPolygonF
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
     QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox,QListWidget)
-from playlist import next_index, project_playlist
+from playlist import project_playlist
+from PySide6.QtCore import QSignalBlocker
 from clip_effects import default_style, normalize_styles, build_light
 from effects_ui import LightDialog, TextDialog, make_text_overlay, apply_text_overlay
 from session import SessionStore, session_path, profile_key, KeepAwake
@@ -136,6 +137,7 @@ class Studio(QMainWindow):
         self.loop=QCheckBox("Zapętl całą playlistę"); self.loop.setChecked(True)
         self.still_seconds=QSpinBox(); self.still_seconds.setRange(1,3600); self.still_seconds.setValue(5)
         self.queue=QListWidget(); self.queue.setMinimumHeight(85); self.queue.setMaximumHeight(145)
+        self.queue.itemChanged.connect(self.toggle_clip)
         self.queue.itemDoubleClicked.connect(lambda item: self.safe(self.play_selected))
         self.status=QLabel("1. Wybierz ekran i rozdzielczość projektora."); self.status.setWordWrap(True)
         self.status.setStyleSheet("color:#00e3b2;padding:8px")
@@ -397,14 +399,60 @@ class Studio(QMainWindow):
         self.timer.stop()
         if self.cap is not None: self.cap.release()
         self.cap=None
+    def included_rows(self):
+        return [i for i,style in enumerate(self.clip_styles) if style.get("included",True)]
+
+    def first_included(self):
+        rows=self.included_rows()
+        if not rows: raise ValueError("Zaznacz przynajmniej jeden film lub zdjęcie na playliście.")
+        return rows[0]
+
+    def neighbor(self,delta,wrap):
+        rows=self.included_rows()
+        if not rows: return None
+        if self.clip_index<0: return rows[0]
+        if delta<0: rows.reverse()
+        return next((i for i in rows if (i-self.clip_index)*delta>0),rows[0] if wrap else None)
+
+    def toggle_clip(self,item):
+        row=self.queue.row(item)
+        if not 0<=row<len(self.clip_styles): return
+        enabled=item.checkState()==Qt.CheckState.Checked
+        self.clip_styles[row]["included"]=enabled
+        if not enabled and row==self.clip_index:
+            playing=self.mode=="media" and self.timer.isActive()
+            target=self.neighbor(1,self.loop.isChecked())
+            if self.mode=="media": self.black()
+            self.release()
+            self.clip_index=-1
+            self.media_path=self.frame=None
+            self.asset.set_frame(None)
+            self.refresh_queue(row)
+            if playing and target is not None:
+                self.safe(lambda: self.start_item(target))
+                return
+        self.say(f"Włączone pozycje: {len(self.included_rows())}/{len(self.playlist)}")
+
+    def start_item(self,index):
+        self.select_clip(index)
+        self.play()
+
     def refresh_queue(self,selected=None):
+        with QSignalBlocker(self.queue):
+            self.populate_queue(selected)
+
+    def populate_queue(self,selected):
         row=self.queue.currentRow() if selected is None else selected
-        self.queue.clear()
+        while self.queue.count()>len(self.playlist): self.queue.takeItem(self.queue.count()-1)
         for i,path in enumerate(self.playlist):
             marker="▶ " if i==self.clip_index else "   "
             style=self.clip_styles[i] if i<len(self.clip_styles) else default_style()
             flags=(" [LIGHT]" if style["light"]["enabled"] else "")+(" [TEXT]" if style["texts"] else "")
-            self.queue.addItem(f"{marker}{i+1:02d}  {Path(path).name}{flags}")
+            if i>=self.queue.count(): self.queue.addItem("")
+            item=self.queue.item(i)
+            item.setText(f"{marker}{i+1:02d}  {Path(path).name}{flags}")
+            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if style.get("included",True) else Qt.CheckState.Unchecked)
             self.queue.item(i).setToolTip(path)
         if self.playlist: self.queue.setCurrentRow(max(0,min(row,len(self.playlist)-1)))
 
@@ -472,18 +520,23 @@ class Studio(QMainWindow):
 
     def play_selected(self):
         self.require()
-        self.select_clip(self.queue.currentRow()); self.play()
+        row=self.queue.currentRow()
+        if row not in self.included_rows():
+            self.say("Zaznacz ptaszek przy tej pozycji, aby ją odtworzyć.")
+            return
+        self.start_item(row)
 
     def step(self,delta):
         self.require()
         if not self.playlist: raise ValueError("Dodaj animacje do playlisty.")
-        index=(self.clip_index+delta)%len(self.playlist) if self.clip_index>=0 else 0
+        index=self.neighbor(delta,True)
+        if index is None: return self.say("Wszystkie pozycje są wyłączone.")
         self.select_clip(index); self.play()
 
     def prepare_restart(self):
         self.require(); self.target_screen()
         if not self.playlist: raise ValueError("Wczytaj materiał do odtwarzania.")
-        self.select_clip(0)
+        self.select_clip(self.first_included())
         if not self.out.isVisible(): self.open_output()
 
     def restart(self):
@@ -494,7 +547,7 @@ class Studio(QMainWindow):
         if self.timer.isActive() and self.mode=="media": return
         if not self.playlist: raise ValueError("Dodaj animacje do playlisty.")
         if self.frame is None or self.clip_index<0 or self.finished:
-            self.select_clip(0)
+            self.select_clip(self.first_included())
         self.mode="media"; self.render(self.frame); self.tabs.setCurrentWidget(self.preview)
         now=time.monotonic() if epoch is None else epoch
         self.video_start=now-(self.frame_index/self.fps if self.cap is not None else self.still_elapsed)
@@ -507,7 +560,7 @@ class Studio(QMainWindow):
         self.timer.stop()
 
     def advance_clip(self):
-        index=next_index(self.clip_index,len(self.playlist),self.loop.isChecked())
+        index=self.neighbor(1,self.loop.isChecked())
         if index is None:
             self.timer.stop(); self.finished=True
             self.say("Koniec playlisty. Ostatnia klatka pozostaje na ekranie."); return
@@ -598,9 +651,9 @@ class Studio(QMainWindow):
         self.playlist=project_playlist(d)
         self.clip_styles=normalize_styles(d.get('clip_styles'),len(self.playlist))
         self.clear_effect_cache(); self.refresh_queue(0)
-        if self.playlist:
+        if self.included_rows():
             i=d.get("clip_index",0)
-            i=i if isinstance(i,int) and 0<=i<len(self.playlist) else 0
+            i=i if isinstance(i,int) and i in self.included_rows() else self.first_included()
             try: self.select_clip(i)
             except (ValueError,OSError,cv.error) as e: warnings.append(str(e))
             self.refresh_queue(d.get("selected_row",i))
@@ -645,7 +698,7 @@ class Studio(QMainWindow):
         self.playlist=project_playlist(d)
         self.clip_styles=normalize_styles(d.get('clip_styles'),len(self.playlist))
         self.clear_effect_cache(); self.refresh_queue(0)
-        if self.playlist: self.select_clip(0)
+        if self.included_rows(): self.select_clip(self.first_included())
         self.say("Projekt odtworzony. Sprawdź ustawienia ekranu i obrys przed projekcją.")
     def closeEvent(self,event):
         self.release(); self.out.close(); event.accept()
@@ -840,7 +893,7 @@ class MultiStudio(QMainWindow):
         self.status.setText("Odtwarzanie wstrzymane na wszystkich wyjściach.")
 
     def play_all(self):
-        ready=[o for o in self.active() if o.H is not None and o.playlist]
+        ready=[o for o in self.active() if o.H is not None and o.included_rows()]
         if not ready:
             self.status.setText("Brak skalibrowanych wyjść z materiałem."); return
         try:

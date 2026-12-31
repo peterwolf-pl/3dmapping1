@@ -14,7 +14,7 @@ def default_text():
                 space="mapped",rotation=0,x=10,y=75,width=80,height=20,align="center",bold=False,italic=False,
                 background=False,bg_color="#000000",bg_opacity=50)
 
-def default_style(): return dict(light=default_light(),texts=[])
+def default_style(): return dict(included=True,light=default_light(),texts=[])
 
 def sanitize(raw,defaults,colors,numbers,booleans):
     d=dict(defaults)
@@ -56,7 +56,7 @@ def normalize_styles(raw,count):
     for i in range(count):
         v=raw[i] if i<len(raw) and isinstance(raw[i],dict) else {}
         texts=v.get("texts")
-        result.append(dict(light=normalize_light(v.get("light")),
+        result.append(dict(included=v.get("included",True) is not False,light=normalize_light(v.get("light")),
                            texts=[normalize_text(t) for t in texts if isinstance(t,dict)] if isinstance(texts,list) else []))
     return result
 

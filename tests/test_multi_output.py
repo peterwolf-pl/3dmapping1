@@ -105,3 +105,40 @@ class MultiOutputTests(unittest.TestCase):
         self.assertTrue(snap["clip_styles"][1]["light"]["enabled"])
         output.remove_selected()
         self.assertEqual(len(output.clip_styles),1)
+
+    def test_checkboxes_skip_restore_and_reorder(self):
+        from PySide6.QtCore import Qt
+        from clip_effects import normalize_styles
+        self.win.add_output(self.app.primaryScreen())
+        o=self.win.outputs[-1]
+        path=str(Path(self.temp.name)/"a.png")
+        cv.imwrite(path,np.zeros((24,32,3),np.uint8))
+        o.playlist=[path]*3
+        o.clip_styles=normalize_styles(None,3)
+        o.refresh_queue(0)
+        o.queue.item(1).setCheckState(Qt.Unchecked)
+        o.restore_snapshot(o.snapshot())
+        self.assertEqual(o.included_rows(),[0,2])
+        o.H=np.eye(3)
+        with patch.object(o,"render"),patch.object(o,"open_output"):
+            o.restart()
+            o.advance_clip()
+            self.assertEqual(o.clip_index,2)
+            o.step(-1)
+            self.assertEqual(o.clip_index,0)
+            o.queue.item(0).setCheckState(Qt.Unchecked)
+            self.assertEqual(o.clip_index,2)
+            o.move_selected(-1)
+            self.assertEqual(o.included_rows(),[1])
+            o.advance_clip()
+            self.assertEqual(o.clip_index,1)
+            o.queue.item(1).setCheckState(Qt.Unchecked)
+            self.assertEqual(o.mode,"black")
+            self.assertFalse(o.timer.isActive())
+            self.assertEqual(o.included_rows(),[])
+            o.queue.item(2).setCheckState(Qt.Checked)
+            o.loop.setChecked(False)
+            o.play()
+            o.advance_clip()
+            self.assertTrue(o.finished)
+            self.assertEqual(o.clip_index,2)
