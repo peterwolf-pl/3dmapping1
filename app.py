@@ -15,6 +15,9 @@ from effects_ui import LightDialog, TextDialog, cache_layers, draw_layers, anima
 from session import SessionStore, session_path, profile_key, KeepAwake
 from mapping import pattern,quad,rectangle,estimate,rectified_size,rectify,output_matrix,warp,overlay,project,detect
 
+def is_photo(path):
+    return Path(path).suffix.lower() in (".png",".jpg",".jpeg",".bmp",".webp",".tif",".tiff")
+
 def read_image(path):
     im=cv.imread(str(path),cv.IMREAD_COLOR)
     if im is None: raise ValueError("Cannot read image. Convert HEIC to JPG or PNG first.")
@@ -171,10 +174,23 @@ class Studio(QMainWindow):
                          ("↑",lambda: self.move_selected(-1)),("↓",lambda: self.move_selected(1)),
                          ("Usuń zaznaczony",self.remove_selected),("Wyczyść listę",self.clear_playlist)]:
             bar.addWidget(self.button(title,fn))
-        bar.addWidget(QLabel("Zdjęcia (s)")); bar.addWidget(self.still_seconds)
+        bar.addWidget(QLabel("Domyślnie (s)")); bar.addWidget(self.still_seconds)
         bar=QHBoxLayout(); root.addLayout(bar)
         bar.addWidget(self.button("Oświetlenie peryferii...",self.edit_light))
         bar.addWidget(self.button("Warstwy tekstowe...",self.edit_text))
+        bar.addWidget(QLabel("Czas wybranego zdjęcia"))
+        self.photo_time=QSpinBox()
+        self.photo_time.setRange(0,3600)
+        self.photo_time.setSpecialValueText("Domyślny")
+        self.photo_time.setSuffix(" s")
+        self.photo_time.setKeyboardTracking(False)
+        bar.addWidget(self.photo_time)
+        self.photo_reset=self.button("Użyj domyślnego",lambda:self.photo_time.setValue(0))
+        bar.addWidget(self.photo_reset)
+        self.photo_time.valueChanged.connect(self.change_photo_time)
+        self.queue.currentRowChanged.connect(self.sync_photo_time)
+        self.still_seconds.valueChanged.connect(lambda _: self.refresh_queue())
+        self.sync_photo_time()
         bar.addStretch()
         bar=QHBoxLayout(); root.addLayout(bar)
         bar.addWidget(self.button("Zapisz projekt JSON",self.save_project)); bar.addWidget(self.button("Otwórz projekt JSON",self.load_project))
@@ -343,7 +359,7 @@ class Studio(QMainWindow):
                 self.effect_key=key
             if self.cap is None:
                 elapsed=self.still_elapsed
-                duration=self.still_seconds.value()
+                duration=self.photo_duration(self.clip_index)
             else:
                 elapsed=self.frame_index/self.fps
                 count=self.cap.get(cv.CAP_PROP_FRAME_COUNT)
@@ -375,7 +391,7 @@ class Studio(QMainWindow):
         frame=self.frame if self.clip_index==row else None
         if frame is None:
             path=self.playlist[row]
-            if Path(path).suffix.lower() in (".png",".jpg",".jpeg",".bmp",".webp",".tif",".tiff"):
+            if is_photo(path):
                 frame=cv.imread(path)
             else:
                 cap=cv.VideoCapture(path)
@@ -446,9 +462,27 @@ class Studio(QMainWindow):
         self.select_clip(index)
         self.play()
 
+    def photo_duration(self,row):
+        return self.clip_styles[row].get("photo_seconds") or self.still_seconds.value()
+
+    def sync_photo_time(self,*args):
+        row=self.queue.currentRow()
+        active=0<=row<len(self.playlist) and is_photo(self.playlist[row])
+        with QSignalBlocker(self.photo_time):
+            self.photo_time.setEnabled(active)
+            self.photo_time.setValue((self.clip_styles[row].get("photo_seconds") or 0) if active else 0)
+            self.photo_reset.setEnabled(active and self.photo_time.value()>0)
+
+    def change_photo_time(self,value):
+        row=self.queue.currentRow()
+        if 0<=row<len(self.playlist) and is_photo(self.playlist[row]):
+            self.clip_styles[row]["photo_seconds"]=value or None
+            self.refresh_queue(row)
+
     def refresh_queue(self,selected=None):
         with QSignalBlocker(self.queue):
             self.populate_queue(selected)
+        self.sync_photo_time()
 
     def populate_queue(self,selected):
         row=self.queue.currentRow() if selected is None else selected
@@ -457,6 +491,7 @@ class Studio(QMainWindow):
             marker="▶ " if i==self.clip_index else "   "
             style=self.clip_styles[i] if i<len(self.clip_styles) else default_style()
             flags=(" [LIGHT]" if style["light"]["enabled"] else "")+(" [TEXT]" if style["texts"] else "")
+            if is_photo(path): flags=f"  [{self.photo_duration(i)} s]"+flags
             if i>=self.queue.count(): self.queue.addItem("")
             item=self.queue.item(i)
             item.setText(f"{marker}{i+1:02d}  {Path(path).name}{flags}")
@@ -468,7 +503,7 @@ class Studio(QMainWindow):
     def set_media(self,path):
         # Open the replacement before releasing the previous decoder.
         cap=None; fps=30.
-        if Path(path).suffix.lower() in (".png",".jpg",".jpeg",".bmp",".webp",".tif",".tiff"):
+        if is_photo(path):
             frame=read_image(path)
         else:
             cap=cv.VideoCapture(str(path))
@@ -581,7 +616,7 @@ class Studio(QMainWindow):
         try:
             if self.cap is None:
                 self.still_elapsed=max(0.,time.monotonic()-self.video_start)
-                total=self.still_seconds.value()
+                total=self.photo_duration(self.clip_index)
                 if any(animated(t) for t in self.clip_styles[self.clip_index]["texts"]):
                     self.render(self.frame)
                 if self.still_elapsed>=total: self.advance_clip()

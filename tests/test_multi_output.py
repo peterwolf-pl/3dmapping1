@@ -142,3 +142,36 @@ class MultiOutputTests(unittest.TestCase):
             o.advance_clip()
             self.assertTrue(o.finished)
             self.assertEqual(o.clip_index,2)
+    def test_independent_photo_times(self):
+        from clip_effects import normalize_styles
+        self.win.add_output(self.app.primaryScreen())
+        o=self.win.outputs[-1]
+        path=str(Path(self.temp.name)/"duplicate.png")
+        cv.imwrite(path,np.zeros((24,32,3),np.uint8))
+        o.playlist=[path,path,"video.mov"]
+        o.clip_styles=normalize_styles(None,3)
+        o.refresh_queue(0)
+        o.photo_time.setValue(2)
+        o.queue.setCurrentRow(1)
+        o.photo_time.setValue(8)
+        o.still_seconds.setValue(6)
+        o.move_selected(-1)
+        o.restore_snapshot(o.snapshot())
+        self.assertEqual([o.photo_duration(i) for i in range(2)],[8,2])
+        self.assertIn("[8 s]",o.queue.item(0).text())
+        o.queue.setCurrentRow(2)
+        self.assertFalse(o.photo_time.isEnabled())
+        o.H=np.eye(3)
+        with patch.object(o,"render"),patch.object(o,"open_output"),patch("app.time.monotonic") as clock:
+            clock.return_value=0.
+            o.restart()
+            o.queue.setCurrentRow(1)
+            clock.return_value=7.9
+            o.tick()
+            self.assertEqual(o.clip_index,0)
+            clock.return_value=8.
+            o.tick()
+            self.assertEqual(o.clip_index,1)
+            o.pause()
+        o.photo_reset.click()
+        self.assertEqual(o.photo_duration(1),6)
