@@ -24,7 +24,7 @@ class SessionTests(unittest.TestCase):
         proc=MagicMock(); proc.poll.return_value=None
         with patch("session.sys.platform","darwin"),patch("session.subprocess.Popen",return_value=proc) as popen:
             awake=KeepAwake(); awake.ensure(); awake.ensure()
-            self.assertEqual(popen.call_count,2)
+            self.assertEqual(popen.call_count,3)
             self.assertIn("-w",popen.call_args_list[0].args[0])
             self.assertIn("-u",popen.call_args_list[1].args[0])
             awake.stop()

@@ -57,9 +57,13 @@ class KeepAwake:
                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 # Supplement display-idle assertion with a short, refreshed user-active assertion.
                 # Timeout bounds the lifetime even if the Python process crashes.
-                if self.activity is None or self.activity.poll() is not None:
-                    self.activity=subprocess.Popen(["/usr/bin/caffeinate","-u","-t","15"],
-                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                previous=self.activity
+                self.activity=subprocess.Popen(["/usr/bin/caffeinate","-u","-t","20"],
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                if previous is not None and previous.poll() is None:
+                    previous.terminate()
+                    try: previous.wait(timeout=.2)
+                    except subprocess.TimeoutExpired: previous.kill()
                 if self.process.poll() is not None:
                     return "Nie udało się aktywować caffeinate."
                 return "Ochrona macOS: aktywna (uśpienie / ekran; wygaszacz zależy od polityki systemu)."

@@ -598,6 +598,7 @@ class MultiStudio(QMainWindow):
         self.awake=KeepAwake()
         self.restoring=True
         self.session_warnings=[]
+        self.failed_profiles=set()
         root=QWidget(); self.setCentralWidget(root); layout=QVBoxLayout(root)
         controls=QHBoxLayout(); layout.addLayout(controls)
         self.picker=QComboBox()
@@ -626,7 +627,9 @@ class MultiStudio(QMainWindow):
         except (ValueError,OSError,KeyError,TypeError) as e:
             state={}; self.save_blocked=True
             self.session_warnings.append(f"Nie można odczytać sesji; automatyczny zapis zablokowany: {e}")
+        self.keep_awake.blockSignals(True)
         self.keep_awake.setChecked(bool(state.get("keep_awake",True)))
+        self.keep_awake.blockSignals(False)
         for screen in QApplication.screens():
             key=profile_key(screen_key(screen))
             if key in self.saved_profiles or screen!=QApplication.primaryScreen():
@@ -657,7 +660,8 @@ class MultiStudio(QMainWindow):
         try:
             for o in self.outputs:
                 if o.connected:
-                    snap=o.snapshot(); self.saved_profiles[profile_key(snap["screen_key"])]=snap
+                    snap=o.snapshot(); key=profile_key(snap["screen_key"])
+                    if key not in self.failed_profiles: self.saved_profiles[key]=snap
             current=self.channels.currentWidget()
             state=dict(version=1,outputs=list(self.saved_profiles.values()),
                        keep_awake=self.keep_awake.isChecked(),
@@ -718,13 +722,15 @@ class MultiStudio(QMainWindow):
                 warnings=studio.restore_snapshot(self.saved_profiles[key])
                 if warnings: self.session_warnings.extend(warnings)
             except (ValueError,OSError,KeyError,TypeError,cv.error) as e:
-                self.session_warnings.append(f"Nie przywrócono {screen_label(screen)}: {e}")
+                self.failed_profiles.add(key)
+                self.session_warnings.append(f"Nie przywrócono {screen_label(screen)}: {e}; zachowano poprzedni zapis.")
                 studio.say(self.session_warnings[-1])
 
     def remove_current(self):
         o=self.channels.currentWidget()
         if not isinstance(o,Studio): return
         if QMessageBox.question(self,"Usuń wyjście","Niezapisana kalibracja tej karty zostanie utracona. Usunąć?")!=QMessageBox.StandardButton.Yes: return
+        self.failed_profiles.discard(profile_key(o.assigned_key))
         self.saved_profiles.pop(profile_key(o.assigned_key),None)
         o.close_output(); o.release()
         self.channels.removeTab(self.channels.indexOf(o)); self.outputs.remove(o)
@@ -736,7 +742,8 @@ class MultiStudio(QMainWindow):
         for o in self.outputs:
             if o.connected and o.assigned_screen==screen:
                 snap=o.snapshot()
-                self.saved_profiles[profile_key(snap["screen_key"])]=snap
+                key=profile_key(snap["screen_key"])
+                if key not in self.failed_profiles: self.saved_profiles[key]=snap
                 o.disconnect_output()
                 i=self.channels.indexOf(o)
                 self.channels.setTabText(i,self.channels.tabText(i)+" [ODŁĄCZONY]")

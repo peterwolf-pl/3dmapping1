@@ -19,11 +19,17 @@ class MultiOutputTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app=QApplication.instance() or QApplication([])
     def setUp(self):
+        self.temp=TemporaryDirectory()
+        self.env=patch.dict(os.environ,{"MAPPING_SESSION_PATH":str(Path(self.temp.name)/"session.json")})
+        self.env.start()
+        self.power=patch("app.KeepAwake")
+        self.power.start()
         self.win=MultiStudio()
     def tearDown(self):
         self.win.close()
         self.win.deleteLater()
         self.app.processEvents()
+        self.power.stop(); self.env.stop(); self.temp.cleanup()
     def test_one_output_per_display(self):
         screen=self.app.primaryScreen()
         self.win.add_output(screen)
