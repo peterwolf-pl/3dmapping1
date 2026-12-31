@@ -30,7 +30,7 @@ def default_text():
                 pins=unit_quad(),stretch_x=100,stretch_y=100,space="mapped",rotation=0,x=10,y=75,width=80,height=20,align="center",bold=False,italic=False,
                 background=False,bg_color="#000000",bg_opacity=50)
 
-def default_style(): return dict(photo_seconds=None,included=True,light=default_light(),texts=[])
+def default_style(): return dict(first=0,end=0,speed=1.,photo_seconds=None,included=True,light=default_light(),texts=[])
 
 def sanitize(raw,defaults,colors,numbers,booleans):
     d=dict(defaults)
@@ -55,6 +55,9 @@ def normalize_text(raw):
         (("enter_ms",50,60000),("exit_ms",50,60000),("stretch_x",5,500),("stretch_y",5,500),("size",8,400),("opacity",0,100),("rotation",-360,360),("width",1,100),
          ("height",1,100),("bg_opacity",0,100)),("bold","italic","background"))
     if isinstance(raw,dict):
+        span=raw.get("span")
+        if isinstance(span,list) and len(span)==2 and all(type(v) in (float,int) for v in span) and 0<=span[0]<span[1]<=1:
+            d["span"]=list(span)
         if isinstance(raw.get("link"),str): d["link"]=raw["link"][:64]
         for key in ("enter","exit"):
             if raw.get(key) in MOTIONS: d[key]=raw[key]
@@ -78,7 +81,10 @@ def normalize_styles(raw,count):
         texts=v.get("texts")
         seconds=v.get("photo_seconds")
         if type(seconds) is not int or not 1<=seconds<=3600: seconds=None
-        result.append(dict(photo_seconds=seconds,included=v.get("included",True) is not False,light=normalize_light(v.get("light")),
+        speed=v.get("speed",1.)
+        if type(speed) not in (int,float) or not .1<=speed<=8: speed=1.
+        trims={k:v[k] if type(v.get(k)) is int and 0<=v[k]<2**31 else 0 for k in ("first","end")}
+        result.append(dict(**trims,speed=speed,photo_seconds=seconds,included=v.get("included",True) is not False,light=normalize_light(v.get("light")),
                            texts=[normalize_text(t) for t in texts if isinstance(t,dict)] if isinstance(texts,list) else []))
     return result
 

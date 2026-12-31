@@ -9,6 +9,7 @@ from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
     QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox,QListWidget)
 from panels import Panels
+from timeline import Timeline,bounds
 from playlist import project_playlist
 from PySide6.QtCore import QSignalBlocker
 from clip_effects import default_style, normalize_styles, build_light
@@ -162,7 +163,13 @@ class Studio(QMainWindow):
             root.addLayout(grid)
             for i,(label,fn) in enumerate(pairs):
                 grid.addWidget(self.button(label,fn),i//2,i%2)
-        self.panels.heading("Playlista")
+        self.view_mode=QComboBox()
+        self.view_mode.addItems(["Playlista","Timeline"])
+        root.addWidget(self.view_mode)
+        self.timeline=Timeline(self,is_photo)
+        outer.addWidget(self.timeline)
+        self.timeline.hide()
+        self.view_mode.currentIndexChanged.connect(self.switch_view)
         root.addWidget(self.button("Dodaj pliki do playlisty",self.load_media))
         self.queue.setFixedHeight(185)
         root.addWidget(self.queue)
@@ -357,11 +364,36 @@ class Studio(QMainWindow):
         self.tabs.setCurrentWidget(self.asset)
     def require(self):
         if self.H is None: raise ValueError("Najpierw wykonaj kalibrację.")
-    def render(self,frame):
+    def switch_view(self,index):
+        self.queue.setVisible(index==0)
+        self.timeline.setVisible(index==1)
+        self.timeline.rebuild()
+
+    def elapsed_clip(self):
+        if self.cap is None or self.clip_index<0: return self.still_elapsed
+        style=self.clip_styles[self.clip_index]
+        first,_=bounds(style,self.frame_count())
+        return max(0,(self.frame_index-first)/(self.fps*style.get("speed",1)))
+
+    def frame_count(self):
+        count=self.cap.get(cv.CAP_PROP_FRAME_COUNT)
+        return int(count) if np.isfinite(count) and count>0 else 0
+
+    def read_at(self,index):
+        if index==self.frame_index: return
+        if not self.cap.set(cv.CAP_PROP_POS_FRAMES,index):
+            raise ValueError("Nie można przewinąć filmu.")
+        ok,frame=self.cap.read()
+        if not ok: raise ValueError("Nie można odczytać wybranej klatki.")
+        self.frame=frame
+        self.frame_index=index
+
+    def render(self,frame,preview_only=False):
         self.require()
         if frame is None: raise ValueError("Brak klatki.")
-        self.target_screen()
-        if not self.out.isVisible(): self.open_output()
+        if not preview_only:
+            self.target_screen()
+            if not self.out.isVisible(): self.open_output()
         h,w=frame.shape[:2]
         self.matrix=output_matrix(self.H,self.cal_quad,(w,h))
         light=overlay_cache=None
@@ -380,15 +412,18 @@ class Studio(QMainWindow):
                 elapsed=self.still_elapsed
                 duration=self.photo_duration(self.clip_index)
             else:
-                elapsed=self.frame_index/self.fps
-                count=self.cap.get(cv.CAP_PROP_FRAME_COUNT)
-                if np.isfinite(count) and count>1: duration=(count-1)/self.fps
+                elapsed=self.elapsed_clip()
+                a,b=bounds(style,self.frame_count())
+                if b>a+1: duration=(b-a-1)/(self.fps*style.get("speed",1))
             frame=draw_layers(frame,self.text_cache,elapsed,duration)
             overlay_cache=self.projector_cache
             light=self.light_cache
         result=warp(frame,self.matrix,self.size)
         if light is not None: result=cv.add(result,light)
-        self.display(draw_layers(result,overlay_cache,elapsed,duration))
+        result=draw_layers(result,overlay_cache,elapsed,duration)
+        if preview_only: self.preview.set_frame(result)
+        else: self.display(result)
+        self.timeline.mark()
     def clear_effect_cache(self):
         self.projector_cache=self.effect_key=self.light_cache=self.text_cache=None
     def effects_changed(self,row):
@@ -502,6 +537,7 @@ class Studio(QMainWindow):
         with QSignalBlocker(self.queue):
             self.populate_queue(selected)
         self.sync_photo_time()
+        self.timeline.rebuild()
 
     def populate_queue(self,selected):
         row=self.queue.currentRow() if selected is None else selected
@@ -539,6 +575,8 @@ class Studio(QMainWindow):
     def select_clip(self,index):
         if not 0<=index<len(self.playlist): raise ValueError("Brak animacji na playliście.")
         self.set_media(self.playlist[index]); self.clip_index=index
+        if self.cap is not None:
+            self.read_at(bounds(self.clip_styles[index],self.frame_count())[0])
         self.refresh_queue(index)
 
     def load_media(self):
@@ -613,8 +651,8 @@ class Studio(QMainWindow):
             self.select_clip(self.first_included())
         self.mode="media"; self.render(self.frame); self.tabs.setCurrentWidget(self.preview)
         now=time.monotonic() if epoch is None else epoch
-        self.video_start=now-(self.frame_index/self.fps if self.cap is not None else self.still_elapsed)
-        self.timer.start(max(5,round(500/self.fps)) if self.cap is not None else 50)
+        self.video_start=now-self.elapsed_clip()
+        self.timer.start(max(4,round(500/(self.fps*self.clip_styles[self.clip_index].get("speed",1)))) if self.cap is not None else 50)
         self.say(f"Odtwarzanie {self.clip_index+1}/{len(self.playlist)}: {Path(self.media_path).name}")
 
     def pause(self):
@@ -635,18 +673,19 @@ class Studio(QMainWindow):
         try:
             if self.cap is None:
                 self.still_elapsed=max(0.,time.monotonic()-self.video_start)
+                self.timeline.mark()
                 total=self.photo_duration(self.clip_index)
                 if any(animated(t) for t in self.clip_styles[self.clip_index]["texts"]):
                     self.render(self.frame)
                 if self.still_elapsed>=total: self.advance_clip()
                 return
-            desired=int((time.monotonic()-self.video_start)*self.fps)
+            style=self.clip_styles[self.clip_index]
+            first,end=bounds(style,self.frame_count())
+            desired=first+int((time.monotonic()-self.video_start)*self.fps*style.get("speed",1))
             if desired<=self.frame_index: return
-            total=self.cap.get(cv.CAP_PROP_FRAME_COUNT)
-            if np.isfinite(total) and total>0 and desired>=int(total):
-                if self.frame_index>=int(total)-1:
-                    self.advance_clip(); return
-                desired=int(total)-1
+            if end and desired>=end:
+                self.advance_clip()
+                return
             if desired-self.frame_index>8:
                 if self.cap.set(cv.CAP_PROP_POS_FRAMES,desired): self.frame_index=desired-1
                 else: desired=self.frame_index+8
@@ -663,7 +702,7 @@ class Studio(QMainWindow):
             self.black(); self.say(f"Playlista zatrzymana: {e}")
 
     def snapshot(self):
-        return dict(version=1,panel_sizes=self.panels.sizes(),screen_key=self.assigned_key or screen_key(self.target_screen()),
+        return dict(version=1,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),panel_sizes=self.panels.sizes(),screen_key=self.assigned_key or screen_key(self.target_screen()),
             screen=self.screen.currentText(),resolution=list(self.resolution()),
             grid=[self.cols.value(),self.rows.value()],same_camera=self.same.isChecked(),
             ref=self.ref_path,cal=self.cal_path,ref_points=self.ref_view.points,
@@ -718,6 +757,8 @@ class Studio(QMainWindow):
                 self.asset.set_frame(rect if self.ref is not None else None)
             except (ValueError,TypeError,KeyError,cv.error) as e:
                 warnings.append(f"Nie przywrócono kalibracji: {e}")
+        self.view_mode.setCurrentIndex(1 if d.get("timeline")==1 else 0)
+        self.timeline.zoom.setValue(int(d.get("zoom",42)))
         self.playlist=project_playlist(d)
         self.clip_styles=normalize_styles(d.get('clip_styles'),len(self.playlist))
         self.clear_effect_cache(); self.refresh_queue(0)
@@ -735,7 +776,7 @@ class Studio(QMainWindow):
         self.require()
         path=QFileDialog.getSaveFileName(self,"Zapisz projekt","mapping.json","JSON (*.json)")[0]
         if not path: return
-        data=dict(version=1,resolution=list(self.size),grid=[self.cols.value(),self.rows.value()],
+        data=dict(version=1,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),resolution=list(self.size),grid=[self.cols.value(),self.rows.value()],
             ref=self.ref_path,cal=self.cal_path,media=self.media_path,ref_points=self.ref_view.points,
             cal_points=self.cal_quad.tolist(),screen=self.screen.currentText(),
             screen_key=screen_key(self.target_screen()),loop=self.loop.isChecked(),
@@ -765,6 +806,8 @@ class Studio(QMainWindow):
         _,self.known=pattern(*self.resolution(),self.cols.value(),self.rows.value())
         self.cal_view.set_frame(overlay(self.cal,self.known)); self.cal_view.points=d["cal_points"]; self.cal_view.update()
         self.calibrate()
+        self.view_mode.setCurrentIndex(1 if d.get("timeline")==1 else 0)
+        self.timeline.zoom.setValue(int(d.get("zoom",42)))
         self.playlist=project_playlist(d)
         self.clip_styles=normalize_styles(d.get('clip_styles'),len(self.playlist))
         self.clear_effect_cache(); self.refresh_queue(0)

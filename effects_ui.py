@@ -203,7 +203,7 @@ def apply_text_overlay(frame,cache):
     return out
 
 def animated(t):
-    return any(t.get(k,"none")!="none" for k in ("enter","exit"))
+    return bool(t.get("span")) or any(t.get(k,"none")!="none" for k in ("enter","exit"))
 
 def cache_layers(size,texts,space="mapped"):
     # Keep one composited raster for static clips, preserve layer order for motion.
@@ -213,6 +213,11 @@ def cache_layers(size,texts,space="mapped"):
     return [(t,make_text_overlay(size,[t],space)) for t in layers]
 
 def motion(t,elapsed,duration):
+    if duration and "span" in t:
+        l,r=t["span"]
+        if elapsed<l*duration or elapsed>r*duration: return 0.,0.,0.
+        elapsed-=l*duration
+        duration*=r-l
     start=t["enter_ms"]/1000 if t["enter"]!="none" else 0
     end=t["exit_ms"]/1000 if t["exit"]!="none" else 0
     if duration is not None and start+end>duration:
@@ -514,6 +519,7 @@ class TextDialog(QDialog):
         t=normalize_text(dict(pins=self.layers[self.index]["pins"],space=self.space.currentData(),text=self.text.toPlainText(),font=self.font.currentFont().family(),align=self.align.currentData(),
             **{k:b.text() for k,b in self.colors.items()},**{k:b.value() for k,b in self.spins.items()},
             **{k:b.isChecked() for k,b in self.checks.items()}))
+        if "span" in self.layers[self.index]: t["span"]=self.layers[self.index]["span"]
         t["link"]=self.layers[self.index]["link"]
         for key,(combo,duration) in self.anim.items():
             t[key]=combo.currentData()
@@ -601,7 +607,11 @@ class TextDialog(QDialog):
             result=[]
             for old in style["texts"]:
                 link=old.get("link")
-                if link in chosen: result.append(chosen.pop(link))
+                if link in chosen:
+                    item=chosen.pop(link)
+                    item.pop("span",None)
+                    if "span" in old: item["span"]=old["span"]
+                    result.append(item)
                 elif link not in self.original_links: result.append(old)
             style["texts"]=result+list(chosen.values())
 
