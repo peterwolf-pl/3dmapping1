@@ -148,7 +148,7 @@ def make_text_overlay(size,texts):
             c=QColor(t["color"]); c.setAlphaF(t["opacity"]/100); p.setPen(c)
             align={"left":Qt.AlignmentFlag.AlignLeft,"center":Qt.AlignmentFlag.AlignHCenter,
                    "right":Qt.AlignmentFlag.AlignRight}[t["align"]]
-            flags=int(align|Qt.AlignmentFlag.AlignTop)|int(Qt.TextFlag.TextWordWrap)
+            flags=(align|Qt.AlignmentFlag.AlignTop).value|Qt.TextFlag.TextWordWrap.value
             p.drawText(rect,flags,t["text"]); p.restore()
     finally: p.end()
     arr=np.frombuffer(image.constBits(),dtype=np.uint8,count=image.sizeInBytes()).reshape(h,image.bytesPerLine())[:,:w*4].reshape(h,w,4)

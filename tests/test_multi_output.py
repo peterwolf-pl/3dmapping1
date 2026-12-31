@@ -23,7 +23,7 @@ class MultiOutputTests(unittest.TestCase):
         self.env=patch.dict(os.environ,{"MAPPING_SESSION_PATH":str(Path(self.temp.name)/"session.json")})
         self.env.start()
         self.power=patch("app.KeepAwake")
-        self.power.start()
+        self.power.start().return_value.ensure.return_value='Test awake'
         self.win=MultiStudio()
     def tearDown(self):
         self.win.close()
@@ -77,3 +77,31 @@ class MultiOutputTests(unittest.TestCase):
             path=str(Path(temp)/"missing.mp4")
             with self.assertRaisesRegex(ValueError,"missing.mp4"):
                 output.set_media(path)
+
+    def test_text_rendering(self):
+        from effects_ui import make_text_overlay,apply_text_overlay
+        frame=np.zeros((270,480,3),np.uint8)
+        settings=[dict(text="Muzeum",size=120,x=10,y=10,width=80,height=50,color="#ffffff")]
+        cache=make_text_overlay((480,270),settings)
+        self.assertIsNotNone(cache)
+        rendered=apply_text_overlay(frame,cache)
+        self.assertTrue(rendered.any())
+        self.assertFalse(frame.any())
+
+    def test_styles_follow_playlist_reorder(self):
+        from clip_effects import default_style
+        self.win.add_output(self.app.primaryScreen())
+        output=self.win.outputs[-1]
+        output.playlist=["a.mp4","b.mp4"]
+        output.clip_styles=[default_style(),default_style()]
+        output.clip_styles[0]["light"]["enabled"]=True
+        output.clip_styles[0]["texts"]=[{"text":"A"}]
+        output.refresh_queue(0)
+        output.move_selected(1)
+        self.assertEqual(output.playlist,["b.mp4","a.mp4"])
+        self.assertTrue(output.clip_styles[1]["light"]["enabled"])
+        self.assertEqual(output.clip_styles[1]["texts"][0]["text"],"A")
+        snap=output.snapshot()
+        self.assertTrue(snap["clip_styles"][1]["light"]["enabled"])
+        output.remove_selected()
+        self.assertEqual(len(output.clip_styles),1)
