@@ -70,3 +70,48 @@ class PlacementTest(unittest.TestCase):
         o.render(frame)
         self.assertFalse(o.display.call_args.args[0].any())
         o.close()
+
+    def test_corner_drag_rotated_and_stretched(self):
+        from effects_ui import corners, unit_quad
+        t=dict(text="MKA",x=25,y=30,width=40,height=35,rotation=12,stretch_x=110)
+        d=TextDialog([t],np.zeros((360,640,3),np.uint8))
+        d.show()
+        self.app.processEvents()
+        d.pin_mode.setChecked(True)
+        v=d.preview
+        for i in range(4):
+            r,tr,_=v.geometry_for_layer()
+            before=[tr.map(c) for c in corners(r)]
+            a=before[i].toPoint()
+            b=a+QPoint(9,12)
+            QTest.mousePress(v,Qt.LeftButton,pos=a)
+            QTest.mouseMove(v,b)
+            QTest.mouseRelease(v,Qt.LeftButton,pos=b)
+            _,after,_=v.geometry_for_layer()
+            for j,c in enumerate(corners(r)):
+                desired=before[j]+(b-a) if i==j else before[j]
+                self.assertLess((after.map(c)-desired).manhattanLength(),.1)
+        pins=d.layers[0]["pins"]
+        self.assertNotEqual(pins,unit_quad())
+        d.spins["stretch_y"].setValue(140)
+        saved=json.loads(json.dumps([{"texts":d.result_settings()}]))
+        layer=normalize_styles(saved,1)[0]["texts"][0]
+        self.assertEqual(layer["pins"],pins)
+        self.assertEqual(layer["stretch_y"],140)
+        d.reset_warp()
+        self.assertEqual(d.layers[0]["pins"],unit_quad())
+        self.assertEqual(d.layers[0]["rotation"],12)
+        d.close()
+
+    def test_warp_both_spaces_and_invalid_pins(self):
+        from clip_effects import unit_quad
+        self.assertEqual(normalize_text(dict(pins=[[0,0],[1,1],[1,0],[0,1]]))["pins"],unit_quad())
+        for space in ("projector","mapped"):
+            layer=dict(text="MKA",space=space,x=25,y=25,width=50,height=50,
+                       background=True,bg_opacity=100,bg_color="#ffffff",
+                       pins=[[.4,0],[1,0],[1,1],[0,1]])
+            out=apply_text_overlay(np.zeros((200,400,3),np.uint8),
+                                   make_text_overlay((400,200),[layer],space))
+            self.assertFalse(out[60,115].any())
+            self.assertTrue(out[140,115].any())
+            self.assertTrue(out[65,220].any())

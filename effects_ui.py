@@ -2,7 +2,8 @@
 import math
 from PySide6.QtWidgets import QDoubleSpinBox, QScrollArea, QWidget
 from PySide6.QtCore import QPointF
-from PySide6.QtGui import QTransform, QPen
+from PySide6.QtGui import QTransform, QPen, QPolygonF
+from clip_effects import unit_quad, valid_pins
 from pathlib import Path
 import cv2 as cv
 import numpy as np
@@ -137,6 +138,22 @@ def rotation(rect,angle):
     center=rect.center()
     return QTransform().translate(center.x(),center.y()).rotate(angle).translate(-center.x(),-center.y())
 
+def corners(r):
+    return [r.topLeft(),r.topRight(),r.bottomRight(),r.bottomLeft()]
+
+def stretch(r,t):
+    c=r.center()
+    return (QTransform().translate(c.x(),c.y()).scale(t["stretch_x"]/100,t["stretch_y"]/100)
+            .translate(-c.x(),-c.y()) * rotation(r,t["rotation"]))
+
+def text_transform(r,t):
+    base=stretch(r,t)
+    if t["pins"]==unit_quad(): return base
+    dest=QPolygonF([QPointF(r.x()+u*r.width(),r.y()+v*r.height()) for u,v in t["pins"]])
+    warp=QTransform()
+    if not QTransform.quadToQuad(QPolygonF(corners(r)),dest,warp): return base
+    return warp * base
+
 def make_text_overlay(size,texts,space="mapped"):
     """Render text once into a transparent source-space canvas, then cache its occupied ROI."""
     w,h=size
@@ -152,7 +169,7 @@ def make_text_overlay(size,texts,space="mapped"):
             if not t["text"]: continue
             rect=box(t,w,h)
             p.save()
-            p.setTransform(rotation(rect,t["rotation"]))
+            p.setTransform(text_transform(rect,t))
             p.setClipRect(rect)
             if t["background"]:
                 c=QColor(t["bg_color"]); c.setAlphaF(t["bg_opacity"]/100); p.fillRect(rect,c)
@@ -192,7 +209,7 @@ class Placement(QLabel):
         if not 0<=e.index<len(e.layers): return None
         t=e.layers[e.index]
         r=box(t,self.width(),self.height())
-        transform=rotation(r,t["rotation"])
+        transform=text_transform(r,t)
         handle=QPointF(r.center().x(),r.top()+9)
         return r,transform,transform.map(handle)
 
@@ -203,13 +220,14 @@ class Placement(QLabel):
         r,tr,handle=g
         p=QPainter(self)
         p.setPen(QPen(QColor("#00ffc0"),1.5))
-        p.setTransform(tr)
-        p.drawRect(r)
-        p.resetTransform()
+        p.drawPolygon(QPolygonF([tr.map(c) for c in corners(r)]))
         p.setBrush(QColor("#123839"))
         p.drawEllipse(handle,6,6)
-        corner=tr.map(r.bottomRight())
-        p.drawRect(QRectF(corner.x()-5,corner.y()-5,10,10))
+        pins=self.editor.pin_mode.isChecked()
+        if pins: p.setBrush(QColor("#ffb641"))
+        for c in corners(r) if pins else [r.bottomRight()]:
+            corner=tr.map(c)
+            p.drawRect(QRectF(corner.x()-5,corner.y()-5,10,10))
         p.end()
 
     def mousePressEvent(self,event):
@@ -217,16 +235,31 @@ class Placement(QLabel):
         if not g: return
         r,tr,handle=g
         point=event.position()
+        if self.editor.pin_mode.isChecked() and event.button()==Qt.MouseButton.LeftButton:
+            dist=[(point-tr.map(c)).manhattanLength() for c in corners(r)]
+            if min(dist)<14:
+                self.drag=(point,r,dict(self.editor.layers[self.editor.index]),False,False,dist.index(min(dist)))
+                return
         turning=(point-handle).manhattanLength()<12 or event.button()==Qt.MouseButton.RightButton
-        resizing=not turning and (point-tr.map(r.bottomRight())).manhattanLength()<12
+        resizing=not self.editor.pin_mode.isChecked() and not turning and (point-tr.map(r.bottomRight())).manhattanLength()<12
         if not resizing and not turning and not r.contains(tr.inverted()[0].map(point)): return
-        self.drag=(point,r,dict(self.editor.layers[self.editor.index]),turning,resizing)
+        self.drag=(point,r,dict(self.editor.layers[self.editor.index]),turning,resizing,None)
 
     def mouseMoveEvent(self,event):
         if not self.drag: return
-        start,r,t,turning,resizing=self.drag
+        start,r,t,turning,resizing,pin=self.drag
         point=event.position()
         e=self.editor
+        if pin is not None:
+            inv=stretch(r,t).inverted()[0]
+            delta=inv.map(point)-inv.map(start)
+            pins=[list(pair) for pair in t["pins"]]
+            pins[pin][0]+=delta.x()/r.width()
+            pins[pin][1]+=delta.y()/r.height()
+            if valid_pins(pins):
+                e.layers[e.index]["pins"]=pins
+                e.update_preview()
+            return
         if resizing:
             local=QTransform().rotate(-t["rotation"]).map(point-start)
             e.loading=True
@@ -275,7 +308,15 @@ class TextDialog(QDialog):
         root=QVBoxLayout(self)
         self.preview=Placement(self)
         root.addWidget(self.preview,0,Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(QLabel("Przeciągnij ramkę. Kółko lub prawy przycisk obraca blok. Kwadrat zmienia jego rozmiar."))
+        tools=QHBoxLayout()
+        root.addLayout(tools)
+        self.pin_mode=QCheckBox("Perspektywa • 4 narożniki")
+        self.pin_mode.toggled.connect(lambda _: self.preview.update())
+        tools.addWidget(self.pin_mode)
+        reset=QPushButton("Wyzeruj deformację")
+        reset.clicked.connect(self.reset_warp)
+        tools.addWidget(reset)
+        root.addWidget(QLabel("Przeciągnij żółte narożniki lub wnętrze ramki. Prawy przycisk obraca blok."))
         if corners is None: root.addWidget(QLabel("Brak kalibracji. Podgląd projektora ma czarne tło."))
         self.list=QListWidget(); self.list.setMaximumHeight(90); root.addWidget(self.list)
         bar=QHBoxLayout(); root.addLayout(bar)
@@ -300,7 +341,8 @@ class TextDialog(QDialog):
             b.clicked.connect(lambda checked=False,b=b:color_pick(self,b,self.changed))
             self.editor.addRow(label,b)
         self.spins={}
-        for k,label,lo,hi,suffix in (("size","Rozmiar fontu",8,400," px"),("opacity","Krycie tekstu",0,100,"%"),
+        for k,label,lo,hi,suffix in (("stretch_x","Rozciągnij poziomo",5,500,"%"),
+            ("stretch_y","Rozciągnij pionowo",5,500,"%"),("size","Rozmiar fontu",8,400," px"),("opacity","Krycie tekstu",0,100,"%"),
             ("rotation","Obrót",-360,360,"°"),("x","Pozycja X",-100,100,"%"),("y","Pozycja Y",-100,100,"%"),("width","Szerokość bloku",1,100,"%"),
             ("height","Wysokość bloku",1,100,"%"),("bg_opacity","Krycie tła",0,100,"%")):
             if k in ("x","y"):
@@ -345,12 +387,17 @@ class TextDialog(QDialog):
         self.loading=False; self.update_preview()
     def changed(self,*args):
         if self.loading or not 0<=self.index<len(self.layers): return
-        t=normalize_text(dict(space=self.space.currentData(),text=self.text.toPlainText(),font=self.font.currentFont().family(),align=self.align.currentData(),
+        t=normalize_text(dict(pins=self.layers[self.index]["pins"],space=self.space.currentData(),text=self.text.toPlainText(),font=self.font.currentFont().family(),align=self.align.currentData(),
             **{k:b.text() for k,b in self.colors.items()},**{k:b.value() for k,b in self.spins.items()},
             **{k:b.isChecked() for k,b in self.checks.items()}))
         self.layers[self.index]=t
         self.list.item(self.index).setText(f"{self.index+1:02d}  "+(t["text"].replace("\n"," ")[:45] or "(pusty tekst)"))
         self.update_preview()
+    def reset_warp(self):
+        if self.index<0: return
+        self.layers[self.index].update(pins=unit_quad(),stretch_x=100,stretch_y=100)
+        self.select(self.index)
+
     def add_layer(self):
         self.layers.append(default_text()); self.refresh(len(self.layers)-1)
     def remove_layer(self):
