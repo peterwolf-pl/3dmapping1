@@ -1,0 +1,322 @@
+"""3D Mapping Studio - local desktop controller and projector output."""
+import sys, json, time
+from pathlib import Path
+import cv2 as cv
+import numpy as np
+from PySide6.QtCore import Qt, QRectF, QTimer, Signal
+from PySide6.QtGui import QImage, QPainter, QColor, QPen, QPolygonF
+from PySide6.QtCore import QPointF
+from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
+    QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox)
+from mapping import pattern,quad,rectangle,estimate,rectified_size,rectify,output_matrix,warp,overlay,project
+
+def read_image(path):
+    im=cv.imread(str(path),cv.IMREAD_COLOR)
+    if im is None: raise ValueError("Cannot read image. Convert HEIC to JPG or PNG first.")
+    return im
+
+def qimage(frame):
+    rgb=cv.cvtColor(frame,cv.COLOR_BGR2RGB)
+    h,w=rgb.shape[:2]
+    return QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()
+
+class View(QWidget):
+    changed=Signal()
+    def __init__(self,editable=False,stretch=False):
+        super().__init__()
+        self.img=None; self.points=[]; self.editable=editable; self.stretch=stretch
+        self.setMinimumSize(250,180)
+    def set_frame(self,frame):
+        self.img=None if frame is None else qimage(frame)
+        self.update()
+    def bounds(self):
+        if self.img is None: return QRectF(self.rect())
+        if self.stretch: return QRectF(self.rect())
+        s=min(self.width()/self.img.width(),self.height()/self.img.height())
+        w,h=self.img.width()*s,self.img.height()*s
+        return QRectF((self.width()-w)/2,(self.height()-h)/2,w,h)
+    def paintEvent(self,event):
+        p=QPainter(self); p.fillRect(self.rect(),QColor("#101317"))
+        if self.img is None:
+            p.setPen(QColor("#81909d")); p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,"Brak obrazu")
+            return
+        r=self.bounds()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,not self.stretch)
+        p.drawImage(r,self.img)
+        if not self.points: return
+        ps=[QPointF(r.left()+x*r.width()/self.img.width(),r.top()+y*r.height()/self.img.height()) for x,y in self.points]
+        p.setPen(QPen(QColor("#00e3b2"),2))
+        if len(ps)>1: p.drawPolyline(QPolygonF(ps+([ps[0]] if len(ps)==4 else [])))
+        for i,pt in enumerate(ps):
+            p.drawEllipse(pt,5,5); p.drawText(pt+QPointF(9,-9),str(i+1))
+    def mousePressEvent(self,event):
+        if not self.editable or self.img is None: return
+        r=self.bounds(); pt=event.position()
+        if event.button()==Qt.MouseButton.RightButton:
+            if self.points: self.points.pop()
+        elif event.button()==Qt.MouseButton.LeftButton and r.contains(pt):
+            if len(self.points)==4: self.points=[]
+            self.points.append([min(self.img.width()-1,(pt.x()-r.left())*self.img.width()/r.width()),
+                                min(self.img.height()-1,(pt.y()-r.top())*self.img.height()/r.height())])
+        else: return
+        self.update(); self.changed.emit()
+    def clear(self):
+        self.points=[]; self.update(); self.changed.emit()
+
+class Projector(View):
+    def __init__(self):
+        super().__init__(stretch=True)
+        self.setWindowTitle("3D Mapping | Projector")
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self.setCursor(Qt.CursorShape.BlankCursor)
+    def keyPressEvent(self,e):
+        if e.key()==Qt.Key.Key_Escape: self.hide()
+    def paintEvent(self,event):
+        p=QPainter(self); p.fillRect(self.rect(),Qt.GlobalColor.black)
+        if self.img is not None: p.drawImage(QRectF(self.rect()),self.img)
+
+class Studio(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("3D Mapping Studio | 0.1")
+        self.resize(1250,800)
+        self.ref=self.cal=self.rectified=self.H=self.matrix=self.cal_quad=None
+        self.ref_path=self.cal_path=self.media_path=None
+        self.cap=None; self.frame=None; self.mode="black"; self.loaded_screen=None
+        self.fps=30.; self.video_start=0.; self.frame_index=-1
+        self.size=(1920,1080); self.known={}
+        self.out=Projector()
+        self.timer=QTimer(self); self.timer.timeout.connect(self.tick)
+        self.ref_view=View(True); self.cal_view=View(True)
+        self.preview=View(); self.asset=View()
+        self.ref_view.changed.connect(self.invalidate)
+        self.cal_view.changed.connect(self.invalidate)
+        self.screen=QComboBox()
+        for i,s in enumerate(QApplication.screens()):
+            g=s.geometry(); self.screen.addItem(f"{i+1}: {s.name()} | {g.width()} x {g.height()}",s.name())
+        if self.screen.count()>1: self.screen.setCurrentIndex(1)
+        self.w=QSpinBox(); self.w.setRange(640,7680); self.w.setValue(1920)
+        self.h=QSpinBox(); self.h.setRange(480,4320); self.h.setValue(1080)
+        self.cols=QSpinBox(); self.cols.setRange(3,12); self.cols.setValue(8)
+        self.rows=QSpinBox(); self.rows.setRange(3,8); self.rows.setValue(5)
+        for control in (self.w,self.h,self.cols,self.rows): control.valueChanged.connect(self.invalidate_pattern)
+        self.screen.currentIndexChanged.connect(self.invalidate_pattern)
+        self.same=QCheckBox("Ten sam nieruchomy aparat, identyczny kadr i rozdzielczość")
+        self.same.setChecked(True); self.same.toggled.connect(self.invalidate)
+        self.loop=QCheckBox("Zapętl film"); self.loop.setChecked(True)
+        self.status=QLabel("1. Wybierz ekran i rozdzielczość projektora."); self.status.setWordWrap(True)
+        self.status.setStyleSheet("color:#00e3b2;padding:8px")
+        self.tabs=QTabWidget()
+        self.tabs.addTab(self.ref_view,"1 / Referencja")
+        self.tabs.addTab(self.cal_view,"2 / Kalibracja")
+        self.tabs.addTab(self.asset,"3 / Materiał")
+        self.tabs.addTab(self.preview,"4 / Wyjście projektora")
+        panel=QWidget(); self.setCentralWidget(panel); root=QVBoxLayout(panel)
+        root.addWidget(QLabel("3D MAPPING STUDIO  /  PHOTO CALIBRATION"))
+        grid=QGridLayout(); root.addLayout(grid)
+        for i,(name,widget) in enumerate([("Ekran",self.screen),("Szerokość",self.w),("Wysokość",self.h),("Kolumny",self.cols),("Rzędy",self.rows)]):
+            grid.addWidget(QLabel(name),0,i); grid.addWidget(widget,1,i)
+        bar=QHBoxLayout(); root.addLayout(bar)
+        for title,fn in [("Otwórz projektor",self.open_output),("Wyświetl markery",self.show_pattern),("Blackout",self.black),("Zamknij projektor",self.close_output)]:
+            bar.addWidget(self.button(title,fn))
+        bar=QHBoxLayout(); root.addLayout(bar)
+        for title,fn in [("Wczytaj zdjęcie drzwi",self.load_ref),("Wczytaj zdjęcie kalibracji",self.load_cal),("Reset punktów",self.reset_points),("Oblicz kalibrację",self.calibrate),("Test obrysu",self.test_outline)]:
+            bar.addWidget(self.button(title,fn))
+        root.addWidget(self.same)
+        root.addWidget(QLabel("Zaznacz 4 narożniki: lewy górny, prawy górny, prawy dolny, lewy dolny. Prawy klik cofa."))
+        root.addWidget(self.tabs,1)
+        bar=QHBoxLayout(); root.addLayout(bar)
+        for title,fn in [("Eksport PNG referencji",self.export_ref),("Wczytaj PNG / JPG / MP4 / MOV",self.load_media),("Pokaż zdjęcie",self.show_ref),("Odtwórz",self.play),("Pauza",self.pause)]:
+            bar.addWidget(self.button(title,fn))
+        bar.addWidget(self.loop)
+        bar=QHBoxLayout(); root.addLayout(bar)
+        bar.addWidget(self.button("Zapisz projekt JSON",self.save_project)); bar.addWidget(self.button("Otwórz projekt JSON",self.load_project))
+        root.addWidget(self.status)
+        self.setStyleSheet("QWidget{background:#191e25;color:#e8eef5;font-size:13px;} QPushButton{background:#2b3541;border:1px solid #43505e;padding:8px;border-radius:4px;} QPushButton:hover{background:#3c5264;} QComboBox,QSpinBox{background:#252e38;padding:5px;} QTabBar::tab{padding:10px;background:#252e38;} QTabBar::tab:selected{background:#3b4e5e;}")
+
+    def button(self,title,fn):
+        b=QPushButton(title); b.clicked.connect(lambda: self.safe(fn)); return b
+    def safe(self,fn):
+        try: fn()
+        except (ValueError,OSError,cv.error,KeyError,TypeError) as e:
+            self.black()
+            self.status.setText(str(e)); QMessageBox.warning(self,"3D Mapping",str(e))
+    def say(self,s): self.status.setText(s)
+    def invalidate(self,*args):
+        self.H=self.matrix=self.cal_quad=self.rectified=None
+        self.asset.set_frame(None)
+        self.black()
+        self.say("Zmieniono geometrię. Oblicz kalibrację ponownie.")
+    def invalidate_pattern(self,*args):
+        self.known={}
+        self.invalidate()
+    def resolution(self): return self.w.value(),self.h.value()
+    def open_output(self):
+        screens=QApplication.screens()
+        i=self.screen.currentIndex()
+        if not 0<=i<len(screens): raise ValueError("Wybrany ekran nie jest dostępny.")
+        s=screens[i]; self.out.hide(); self.out.winId()
+        self.out.windowHandle().setScreen(s); self.out.setGeometry(s.geometry())
+        self.out.showFullScreen()
+        self.loaded_screen=s.name()
+    def close_output(self): self.black(); self.out.hide()
+    def display(self,frame):
+        self.preview.set_frame(frame); self.out.set_frame(frame)
+    def black(self):
+        self.timer.stop(); self.mode="black"
+        self.display(np.zeros((self.h.value(),self.w.value(),3),np.uint8))
+    def show_pattern(self):
+        self.timer.stop(); self.mode="pattern"
+        self.size=self.resolution()
+        frame,self.known=pattern(*self.size,self.cols.value(),self.rows.value())
+        if not self.out.isVisible(): self.open_output()
+        self.display(frame); self.tabs.setCurrentWidget(self.preview)
+        self.say("Zrób zdjęcie markerów. Nie zmieniaj położenia projektora ani ustawień geometrii.")
+    def choose(self,caption,types):
+        return QFileDialog.getOpenFileName(self,caption,"",types)[0]
+    def load_ref(self):
+        path=self.choose("Zdjęcie referencyjne","Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)")
+        if not path: return
+        self.ref=read_image(path); self.ref_path=path
+        self.ref_view.set_frame(self.ref); self.ref_view.points=[]; self.ref_view.update()
+        self.invalidate(); self.tabs.setCurrentWidget(self.ref_view)
+        self.say("Zaznacz cztery narożniki obiektu na zdjęciu referencyjnym.")
+    def load_cal(self):
+        path=self.choose("Zdjęcie kalibracyjne","Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)")
+        if not path: return
+        self.cal=read_image(path); self.cal_path=path
+        _,self.known=pattern(*self.resolution(),self.cols.value(),self.rows.value())
+        self.cal_view.set_frame(overlay(self.cal,self.known)); self.cal_view.points=[]; self.cal_view.update()
+        self.invalidate(); self.tabs.setCurrentWidget(self.cal_view)
+        self.say("Wykryte markery oznaczono na zielono. Jeśli aparat się przesunął, odznacz opcję stałego kadru i wskaż te same narożniki.")
+    def reset_points(self):
+        v=self.tabs.currentWidget()
+        if isinstance(v,View) and v.editable: v.clear()
+    def calibrate(self):
+        if self.ref is None or self.cal is None: raise ValueError("Wczytaj oba zdjęcia.")
+        rq=quad(self.ref_view.points)
+        if len(self.cal_view.points)==4: cq=quad(self.cal_view.points)
+        elif len(self.cal_view.points)!=0: raise ValueError("Dokończ zaznaczanie 4 narożników na zdjęciu kalibracyjnym.")
+        elif self.same.isChecked() and self.ref.shape[:2]==self.cal.shape[:2]: cq=rq.copy()
+        else: raise ValueError("Wskaż cztery narożniki obiektu na zdjęciu kalibracyjnym.")
+        self.size=self.resolution()
+        _,self.known=pattern(*self.size,self.cols.value(),self.rows.value())
+        H,stats=estimate(self.cal,self.known,cq)
+        mapped=project(cq,H)
+        if not cv.isContourConvex(mapped.astype(np.float32)) or np.any(mapped < -2) or np.any(mapped[:,0]>self.size[0]+1) or np.any(mapped[:,1]>self.size[1]+1):
+            raise ValueError("Obiekt wychodzi poza obszar projekcji lub geometria jest niestabilna. Skoryguj ustawienie projektora.")
+        # Invalidate first; publish only a successfully computed solution.
+        sz=rectified_size(rq); rect=rectify(self.ref,rq,sz)
+        self.H,self.cal_quad,self.rectified=H,cq,rect
+        self.asset.set_frame(rect)
+        self.say(f"Kalibracja: {stats['inlier_markers']}/{stats['markers']} markerów | RMS {stats['rms']:.2f} px projektora | pokrycie {stats['coverage']:.0%}. Sprawdź obrys na obiekcie.")
+        self.tabs.setCurrentWidget(self.asset)
+    def require(self):
+        if self.H is None: raise ValueError("Najpierw wykonaj kalibrację.")
+    def render(self,frame):
+        self.require()
+        if frame is None: raise ValueError("Brak klatki.")
+        h,w=frame.shape[:2]
+        self.matrix=output_matrix(self.H,self.cal_quad,(w,h))
+        self.display(warp(frame,self.matrix,self.size))
+    def test_outline(self):
+        self.require(); self.timer.stop(); self.mode="outline"
+        h,w=self.rectified.shape[:2]; img=np.zeros((h,w,3),np.uint8)
+        t=max(2,min(w,h)//180)
+        cv.rectangle(img,(t,t),(w-t-1,h-t-1),(255,255,255),t)
+        cv.line(img,(0,h//2),(w-1,h//2),(0,200,255),t)
+        cv.line(img,(w//2,0),(w//2,h-1),(0,200,255),t)
+        self.render(img); self.tabs.setCurrentWidget(self.preview)
+    def show_ref(self):
+        self.require(); self.timer.stop(); self.mode="reference"; self.render(self.rectified)
+        self.tabs.setCurrentWidget(self.preview)
+    def export_ref(self):
+        self.require()
+        path=QFileDialog.getSaveFileName(self,"Szablon animacji","reference.png","PNG (*.png)")[0]
+        if path and not cv.imwrite(path,self.rectified): raise ValueError("Nie można zapisać obrazu.")
+    def release(self):
+        self.timer.stop()
+        if self.cap is not None: self.cap.release()
+        self.cap=None
+    def set_media(self,path):
+        self.release(); self.media_path=None; self.frame=None
+        if Path(path).suffix.lower() in (".png",".jpg",".jpeg",".bmp",".webp",".tif",".tiff"):
+            self.frame=read_image(path)
+        else:
+            cap=cv.VideoCapture(str(path))
+            ok,frame=cap.read()
+            if not ok:
+                cap.release(); raise ValueError("Nie można odczytać filmu. Użyj MP4 H.264.")
+            self.cap=cap; self.frame=frame; fps=cap.get(cv.CAP_PROP_FPS)
+            self.fps=fps if np.isfinite(fps) and 1<=fps<=240 else 30.
+            self.frame_index=0
+        self.media_path=path; self.asset.set_frame(self.frame)
+    def load_media(self):
+        path=self.choose("Materiał projekcji","Media (*.jpg *.jpeg *.png *.bmp *.webp *.mp4 *.mov *.avi *.mkv *.webm)")
+        if not path: return
+        self.black(); self.set_media(path); self.tabs.setCurrentWidget(self.asset)
+        if self.rectified is not None:
+            h,w=self.frame.shape[:2]; rh,rw=self.rectified.shape[:2]
+            if abs((w/h)/(rw/rh)-1)>.02: self.say("Uwaga: inne proporcje materiału. Obraz zostanie rozciągnięty do obiektu. Najlepiej użyj eksportowanego szablonu.")
+            else: self.say("Materiał gotowy. Odtwórz na projektorze.")
+    def play(self):
+        self.require()
+        if self.frame is None: raise ValueError("Wczytaj materiał do odtwarzania.")
+        self.mode="media"; self.render(self.frame); self.tabs.setCurrentWidget(self.preview)
+        if self.cap is not None:
+            self.video_start=time.monotonic()-self.frame_index/self.fps
+            self.timer.start(max(5,round(500/self.fps)))
+    def pause(self): self.timer.stop()
+    def tick(self):
+        if self.cap is None or self.mode!="media" or self.H is None: self.timer.stop(); return
+        desired=int((time.monotonic()-self.video_start)*self.fps)
+        if desired<=self.frame_index: return
+        if desired-self.frame_index>8:
+            self.cap.set(cv.CAP_PROP_POS_FRAMES,desired); self.frame_index=desired-1
+        ok=True; frame=None
+        while self.frame_index<desired:
+            ok,frame=self.cap.read()
+            if not ok: break
+            self.frame_index+=1
+        if not ok:
+            if not self.loop.isChecked(): self.timer.stop(); return
+            self.cap.set(cv.CAP_PROP_POS_FRAMES,0); ok,frame=self.cap.read()
+            if not ok: self.timer.stop(); return
+            self.frame_index=0; self.video_start=time.monotonic()
+        if frame is not None:
+            self.frame=frame
+            try: self.render(frame)
+            except (ValueError,cv.error) as e: self.black(); self.say(str(e))
+    def save_project(self):
+        self.require()
+        path=QFileDialog.getSaveFileName(self,"Zapisz projekt","mapping.json","JSON (*.json)")[0]
+        if not path: return
+        data=dict(version=1,resolution=list(self.size),grid=[self.cols.value(),self.rows.value()],
+            ref=self.ref_path,cal=self.cal_path,media=self.media_path,ref_points=self.ref_view.points,
+            cal_points=self.cal_quad.tolist(),screen=self.screen.currentText())
+        Path(path).write_text(json.dumps(data,indent=2),encoding="utf-8")
+    def load_project(self):
+        path=self.choose("Otwórz projekt","JSON (*.json)")
+        if not path: return
+        d=json.loads(Path(path).read_text(encoding="utf-8"))
+        if d["version"]!=1: raise ValueError("Nieobsługiwana wersja projektu.")
+        self.release(); self.media_path=None; self.frame=None
+        self.w.setValue(d["resolution"][0]); self.h.setValue(d["resolution"][1])
+        self.cols.setValue(d["grid"][0]); self.rows.setValue(d["grid"][1])
+        i=self.screen.findText(d["screen"])
+        if i>=0: self.screen.setCurrentIndex(i)
+        self.ref_path,self.cal_path=d["ref"],d["cal"]
+        self.ref,self.cal=read_image(self.ref_path),read_image(self.cal_path)
+        self.ref_view.set_frame(self.ref); self.ref_view.points=d["ref_points"]; self.ref_view.update()
+        _,self.known=pattern(*self.resolution(),self.cols.value(),self.rows.value())
+        self.cal_view.set_frame(overlay(self.cal,self.known)); self.cal_view.points=d["cal_points"]; self.cal_view.update()
+        self.calibrate()
+        if d.get("media"): self.set_media(d["media"])
+        self.say("Projekt odtworzony. Sprawdź ustawienia ekranu i obrys przed projekcją.")
+    def closeEvent(self,event):
+        self.release(); self.out.close(); event.accept()
+
+if __name__=="__main__":
+    app=QApplication(sys.argv)
+    win=Studio(); win.show()
+    sys.exit(app.exec())
