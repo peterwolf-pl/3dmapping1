@@ -1,5 +1,6 @@
 """Qt editors and cached source-space text rasterization."""
 from panels import setup_dialog
+from guides import grid_lines,paint_guides
 import math
 from uuid import uuid4
 from copy import deepcopy
@@ -264,17 +265,32 @@ class Placement(QLabel):
         self.drag=None
         self.setMouseTracking(True)
 
+    def source_size(self):
+        if self.editor.mapped_preview():
+            h,w=self.editor.preview_frame.shape[:2]
+            return w,h
+        return self.width(),self.height()
+
     def geometry_for_layer(self):
         e=self.editor
         if not 0<=e.index<len(e.layers): return None
         t=e.layers[e.index]
-        r=box(t,self.width(),self.height())
-        transform=text_transform(r,t)
+        r=box(t,*self.source_size())
+        transform=text_transform(r,t)*e.view_transform
         handle=QPointF(r.center().x(),r.top()+9)
         return r,transform,transform.map(handle)
 
     def paintEvent(self,event):
         super().paintEvent(event)
+        e=self.editor
+        if e.grid.isChecked() and e.full_view() and e.target is not None:
+            key=(self.width(),self.height(),tuple(e.target.flat),e.cols.value(),e.rows.value())
+            if key!=getattr(self,"grid_key",None):
+                self.lines=[line for _,_,line in grid_lines(self.width(),self.height(),e.target,e.cols.value(),e.rows.value())]
+                self.grid_key=key
+            p=QPainter(self)
+            paint_guides(p,self.width(),self.height(),e.target,self.lines,e.alpha.value())
+            p.end()
         g=self.geometry_for_layer()
         if not g: return
         r,tr,handle=g
@@ -310,6 +326,9 @@ class Placement(QLabel):
         start,r,t,turning,resizing,pin=self.drag
         point=event.position()
         e=self.editor
+        w,h=self.source_size()
+        inverse=e.view_transform.inverted()[0]
+        point,start=inverse.map(point),inverse.map(start)
         if pin is not None:
             inv=stretch(r,t).inverted()[0]
             delta=inv.map(point)-inv.map(start)
@@ -323,13 +342,13 @@ class Placement(QLabel):
         if resizing:
             local=QTransform().rotate(-t["rotation"]).map(point-start)
             e.loading=True
-            for key,delta,total in (("width",local.x(),self.width()),("height",local.y(),self.height())):
+            for key,delta,total in (("width",local.x(),w),("height",local.y(),h)):
                 e.spins[key].setValue(round(t[key]+100*delta/total))
-            dw=(e.spins["width"].value()-t["width"])*self.width()/100
-            dh=(e.spins["height"].value()-t["height"])*self.height()/100
+            dw=(e.spins["width"].value()-t["width"])*w/100
+            dh=(e.spins["height"].value()-t["height"])*h/100
             shift=QTransform().rotate(t["rotation"]).map(QPointF(dw,dh))-QPointF(dw,dh)
-            e.spins["x"].setValue(t["x"]+50*shift.x()/self.width())
-            e.spins["y"].setValue(t["y"]+50*shift.y()/self.height())
+            e.spins["x"].setValue(t["x"]+50*shift.x()/w)
+            e.spins["y"].setValue(t["y"]+50*shift.y()/h)
             e.loading=False
             e.changed()
         elif turning:
@@ -339,8 +358,8 @@ class Placement(QLabel):
             e.spins["rotation"].setValue(round((t["rotation"]+angle(point)-angle(start)+180)%360-180))
         else:
             e.loading=True
-            e.spins["x"].setValue(t["x"]+100*(point-start).x()/self.width())
-            e.spins["y"].setValue(t["y"]+100*(point-start).y()/self.height())
+            e.spins["x"].setValue(t["x"]+100*(point-start).x()/w)
+            e.spins["y"].setValue(t["y"]+100*(point-start).y()/h)
             e.loading=False
             e.changed()
 
@@ -412,6 +431,26 @@ class TextDialog(QDialog):
         self.finished.connect(lambda _: self.demo.stop())
         self.preview=Placement(self)
         self.preview.setParent(self.panels.stage)
+        self.view_transform=QTransform()
+        self.panels.heading("Siatka perspektywy")
+        self.full=QCheckBox("Pokaż cały ekran projektora")
+        self.full.setChecked(corners is not None)
+        self.full.setEnabled(corners is not None)
+        root.addWidget(self.full)
+        self.grid=QCheckBox("Siatka pomocnicza")
+        self.grid.setChecked(True)
+        self.grid.setEnabled(corners is not None)
+        root.addWidget(self.grid)
+        self.cols=spin(2,48,8)
+        self.rows=spin(2,48,12)
+        self.alpha=spin(5,100,55,"%")
+        controls=QHBoxLayout()
+        root.addLayout(controls)
+        for label,field in (("X",self.cols),("Y",self.rows),("Krycie",self.alpha)):
+            controls.addWidget(QLabel(label))
+            controls.addWidget(field)
+            field.valueChanged.connect(lambda _:self.preview.update())
+        self.panels.hint("Błękitna siatka wewnątrz, pomarańczowa na zewnątrz. Biały obrys wskazuje granicę mappingu.")
         self.panels.heading("Położenie i perspektywa")
         tools=QHBoxLayout()
         root.addLayout(tools)
@@ -468,6 +507,8 @@ class TextDialog(QDialog):
         self.align.currentIndexChanged.connect(self.changed); self.list.currentRowChanged.connect(self.select)
         root.addLayout(side)
         dialog_buttons(self,outer)
+        self.full.toggled.connect(lambda _:self.update_preview())
+        self.grid.toggled.connect(lambda _:self.preview.update())
         self.panels.stage.resized.connect(self.resize_buffers)
         self.refresh(0)
 
@@ -559,6 +600,24 @@ class TextDialog(QDialog):
         seconds=self.clock.elapsed()/1000
         self.update_preview(seconds if seconds<self.demo_duration else None)
 
+    def guide_settings(self):
+        return dict(enabled=self.grid.isChecked(),full=self.full.isChecked() or self.target is None,
+                    cols=self.cols.value(),rows=self.rows.value(),alpha=self.alpha.value())
+
+    def restore_guides(self,settings):
+        if not isinstance(settings,dict): return
+        self.grid.setChecked(settings.get("enabled",True) is True)
+        if self.target is not None: self.full.setChecked(settings.get("full",True) is True)
+        for key,field in (("cols",self.cols),("rows",self.rows),("alpha",self.alpha)):
+            v=settings.get(key)
+            if type(v) is int and field.minimum()<=v<=field.maximum(): field.setValue(v)
+
+    def full_view(self):
+        return self.full.isChecked() or (self.index>=0 and self.layers[self.index]["space"]=="projector")
+
+    def mapped_preview(self):
+        return self.full_view() and self.target is not None and self.index>=0 and self.layers[self.index]["space"]=="mapped"
+
     def update_preview(self,seconds=None):
         if seconds is None: self.demo.stop()
         def composite(frame,space):
@@ -568,13 +627,18 @@ class TextDialog(QDialog):
             return draw_layers(frame,cache_layers((w,h),self.layers,space),seconds,self.demo_duration)
         h,w=self.preview_frame.shape[:2]
         image=composite(self.preview_frame,"mapped")
-        if self.index>=0 and self.layers[self.index]["space"]=="projector":
+        self.view_transform=QTransform()
+        self.full.setEnabled(self.target is not None and (self.index<0 or self.layers[self.index]["space"]=="mapped"))
+        self.grid.setEnabled(self.target is not None and self.full_view())
+        if self.full_view():
             ow,oh=self.raster
             if self.target is None:
                 image=np.zeros((oh,ow,3),np.uint8)
             else:
                 src=np.float32([[0,0],[w-1,0],[w-1,h-1],[0,h-1]])
                 matrix=cv.getPerspectiveTransform(src,self.target)
+                if self.mapped_preview():
+                    self.view_transform=QTransform(*matrix.T.flatten().tolist())
                 image=cv.warpPerspective(image,matrix,self.raster)
                 if self.light is not None: image=cv.add(image,self.light)
             image=composite(image,"projector")

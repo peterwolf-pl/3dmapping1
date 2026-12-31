@@ -110,6 +110,7 @@ class Studio(QMainWindow):
         self.cap=None; self.frame=None; self.mode="black"; self.loaded_screen=None
         self.fps=30.; self.video_start=0.; self.frame_index=-1
         self.playlist=[]; self.clip_index=-1
+        self.guide_settings={}
         self.clip_styles=[]; self.effect_key=None; self.light_cache=None; self.text_cache=None
         self.still_elapsed=0.; self.finished=False
         self.size=(1920,1080); self.known={}
@@ -455,7 +456,9 @@ class Studio(QMainWindow):
                 finally: cap.release()
         corners=project(self.cal_quad,self.H) if self.H is not None else None
         d=TextDialog(self.clip_styles[row]["texts"],frame,self,self.size,corners,self.clip_styles[row]["light"],self.playlist,self.clip_styles,row)
+        d.restore_guides(self.guide_settings)
         if d.exec()!=d.DialogCode.Accepted: return
+        self.guide_settings=d.guide_settings()
         d.apply_to(self.clip_styles)
         self.effects_changed(row)
         self.say("Zapisano teksty, animacje i przypisania do plików.")
@@ -702,7 +705,7 @@ class Studio(QMainWindow):
             self.black(); self.say(f"Playlista zatrzymana: {e}")
 
     def snapshot(self):
-        return dict(version=1,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),panel_sizes=self.panels.sizes(),screen_key=self.assigned_key or screen_key(self.target_screen()),
+        return dict(version=1,guides=self.guide_settings,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),panel_sizes=self.panels.sizes(),screen_key=self.assigned_key or screen_key(self.target_screen()),
             screen=self.screen.currentText(),resolution=list(self.resolution()),
             grid=[self.cols.value(),self.rows.value()],same_camera=self.same.isChecked(),
             ref=self.ref_path,cal=self.cal_path,ref_points=self.ref_view.points,
@@ -776,7 +779,7 @@ class Studio(QMainWindow):
         self.require()
         path=QFileDialog.getSaveFileName(self,"Zapisz projekt","mapping.json","JSON (*.json)")[0]
         if not path: return
-        data=dict(version=1,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),resolution=list(self.size),grid=[self.cols.value(),self.rows.value()],
+        data=dict(version=1,guides=self.guide_settings,timeline=self.view_mode.currentIndex(),zoom=self.timeline.zoom.value(),resolution=list(self.size),grid=[self.cols.value(),self.rows.value()],
             ref=self.ref_path,cal=self.cal_path,media=self.media_path,ref_points=self.ref_view.points,
             cal_points=self.cal_quad.tolist(),screen=self.screen.currentText(),
             screen_key=screen_key(self.target_screen()),loop=self.loop.isChecked(),
