@@ -100,7 +100,7 @@ class Studio(QMainWindow):
         self.cols=QSpinBox(); self.cols.setRange(3,12); self.cols.setValue(8)
         self.rows=QSpinBox(); self.rows.setRange(3,8); self.rows.setValue(5)
         for control in (self.w,self.h,self.cols,self.rows): control.valueChanged.connect(self.invalidate_pattern)
-        self.screen.currentIndexChanged.connect(self.invalidate_pattern)
+        self.screen.currentIndexChanged.connect(self.change_screen)
         self.same=QCheckBox("Ten sam nieruchomy aparat, identyczny kadr i rozdzielczość")
         self.same.setChecked(True); self.same.toggled.connect(self.invalidate)
         self.loop=QCheckBox("Zapętl film"); self.loop.setChecked(True)
@@ -150,6 +150,8 @@ class Studio(QMainWindow):
     def invalidate_pattern(self,*args):
         self.known={}
         self.invalidate()
+    def change_screen(self,*args):
+        self.out.hide(); self.loaded_screen=None; self.invalidate_pattern()
     def resolution(self): return self.w.value(),self.h.value()
     def open_output(self):
         screens=QApplication.screens()
@@ -193,6 +195,7 @@ class Studio(QMainWindow):
         v=self.tabs.currentWidget()
         if isinstance(v,View) and v.editable: v.clear()
     def calibrate(self):
+        self.invalidate()
         if self.ref is None or self.cal is None: raise ValueError("Wczytaj oba zdjęcia.")
         rq=quad(self.ref_view.points)
         if len(self.cal_view.points)==4: cq=quad(self.cal_view.points)
@@ -216,6 +219,7 @@ class Studio(QMainWindow):
     def render(self,frame):
         self.require()
         if frame is None: raise ValueError("Brak klatki.")
+        if not self.out.isVisible(): self.open_output()
         h,w=frame.shape[:2]
         self.matrix=output_matrix(self.H,self.cal_quad,(w,h))
         self.display(warp(frame,self.matrix,self.size))
@@ -301,6 +305,7 @@ class Studio(QMainWindow):
         d=json.loads(Path(path).read_text(encoding="utf-8"))
         if d["version"]!=1: raise ValueError("Nieobsługiwana wersja projektu.")
         self.release(); self.media_path=None; self.frame=None
+        self.invalidate()
         self.w.setValue(d["resolution"][0]); self.h.setValue(d["resolution"][1])
         self.cols.setValue(d["grid"][0]); self.rows.setValue(d["grid"][1])
         i=self.screen.findText(d["screen"])
