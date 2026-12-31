@@ -64,21 +64,36 @@ class View(QWidget):
         self.points=[]; self.update(); self.changed.emit()
 
 class Projector(View):
+    escape_requested=Signal()
     def __init__(self):
         super().__init__(stretch=True)
         self.setWindowTitle("3D Mapping | Projector")
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setCursor(Qt.CursorShape.BlankCursor)
     def keyPressEvent(self,e):
-        if e.key()==Qt.Key.Key_Escape: self.hide()
+        if e.key()==Qt.Key.Key_Escape: self.escape_requested.emit()
     def paintEvent(self,event):
         p=QPainter(self); p.fillRect(self.rect(),Qt.GlobalColor.black)
         if self.img is not None: p.drawImage(QRectF(self.rect()),self.img)
 
+def screen_key(screen):
+    g=screen.geometry()
+    return [screen.name(),screen.manufacturer(),screen.model(),screen.serialNumber(),
+            g.x(),g.y(),g.width(),g.height(),round(screen.devicePixelRatio(),4)]
+
+def screen_label(screen):
+    g=screen.geometry()
+    dpr=screen.devicePixelRatio()
+    return f"{screen.name() or 'Ekran'} | {round(g.width()*dpr)} x {round(g.height()*dpr)} | ({g.x()}, {g.y()})"
+
 class Studio(QMainWindow):
-    def __init__(self):
+    def __init__(self,assigned_screen=None):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | 0.1")
+        self.setWindowTitle("3D Mapping Studio | 0.2")
+        self.assigned_screen=assigned_screen
+        self.assigned_key=screen_key(assigned_screen) if assigned_screen is not None else None
+        self.connected=True
+        self.before_pattern=None
         self.resize(1250,800)
         self.ref=self.cal=self.rectified=self.H=self.matrix=self.cal_quad=None
         self.ref_path=self.cal_path=self.media_path=None
@@ -87,6 +102,7 @@ class Studio(QMainWindow):
         self.size=(1920,1080); self.known={}
         self.out=Projector()
         self.timer=QTimer(self); self.timer.timeout.connect(self.tick)
+        self.out.escape_requested.connect(self.close_output)
         self.ref_view=View(True); self.cal_view=View(True)
         self.preview=View(); self.asset=View()
         self.ref_view.changed.connect(self.invalidate)
@@ -94,9 +110,16 @@ class Studio(QMainWindow):
         self.screen=QComboBox()
         for i,s in enumerate(QApplication.screens()):
             g=s.geometry(); self.screen.addItem(f"{i+1}: {s.name()} | {g.width()} x {g.height()}",s.name())
-        if self.screen.count()>1: self.screen.setCurrentIndex(1)
+        if assigned_screen is not None:
+            self.screen.setCurrentIndex(QApplication.screens().index(assigned_screen))
+            self.screen.setEnabled(False)
+        elif self.screen.count()>1: self.screen.setCurrentIndex(1)
         self.w=QSpinBox(); self.w.setRange(640,7680); self.w.setValue(1920)
         self.h=QSpinBox(); self.h.setRange(480,4320); self.h.setValue(1080)
+        if assigned_screen is not None:
+            g=assigned_screen.geometry(); dpr=assigned_screen.devicePixelRatio()
+            self.w.setValue(round(g.width()*dpr)); self.h.setValue(round(g.height()*dpr))
+        self.size=self.resolution()
         self.cols=QSpinBox(); self.cols.setRange(3,12); self.cols.setValue(8)
         self.rows=QSpinBox(); self.rows.setRange(3,8); self.rows.setValue(5)
         for control in (self.w,self.h,self.cols,self.rows): control.valueChanged.connect(self.invalidate_pattern)
@@ -117,7 +140,7 @@ class Studio(QMainWindow):
         for i,(name,widget) in enumerate([("Ekran",self.screen),("Szerokość",self.w),("Wysokość",self.h),("Kolumny",self.cols),("Rzędy",self.rows)]):
             grid.addWidget(QLabel(name),0,i); grid.addWidget(widget,1,i)
         bar=QHBoxLayout(); root.addLayout(bar)
-        for title,fn in [("Otwórz projektor",self.open_output),("Wyświetl markery",self.show_pattern),("Blackout",self.black),("Zamknij projektor",self.close_output)]:
+        for title,fn in [("Otwórz projektor",self.open_output),("Wyświetl markery",self.show_pattern),("Blackout",self.black),("Zamknij projektor",self.close_output),("Identyfikuj",self.identify)]:
             bar.addWidget(self.button(title,fn))
         bar=QHBoxLayout(); root.addLayout(bar)
         for title,fn in [("Wczytaj zdjęcie drzwi",self.load_ref),("Wczytaj zdjęcie kalibracji",self.load_cal),("Reset punktów",self.reset_points),("Oblicz kalibrację",self.calibrate),("Test obrysu",self.test_outline)]:
@@ -153,21 +176,56 @@ class Studio(QMainWindow):
     def change_screen(self,*args):
         self.out.hide(); self.loaded_screen=None; self.invalidate_pattern()
     def resolution(self): return self.w.value(),self.h.value()
-    def open_output(self):
+    def target_screen(self):
         screens=QApplication.screens()
+        if self.assigned_screen is not None:
+            if not self.connected or self.assigned_screen not in screens:
+                raise ValueError("Ekran odłączony. Dodaj go ponownie z listy ekranów.")
+            return self.assigned_screen
         i=self.screen.currentIndex()
         if not 0<=i<len(screens): raise ValueError("Wybrany ekran nie jest dostępny.")
-        s=screens[i]; self.out.hide(); self.out.winId()
+        return screens[i]
+    def open_output(self):
+        s=self.target_screen(); self.out.hide(); self.out.winId()
         self.out.windowHandle().setScreen(s); self.out.setGeometry(s.geometry())
         self.out.showFullScreen()
         self.loaded_screen=s.name()
     def close_output(self): self.black(); self.out.hide()
+    def identify(self):
+        self.target_screen()
+        self.timer.stop(); self.mode="identify"
+        w,h=self.resolution()
+        frame=np.zeros((h,w,3),np.uint8)
+        text=self.target_screen().name().encode("ascii","replace").decode()
+        if not text: text="DISPLAY"
+        cv.putText(frame,text,(max(20,w//12),h//2),cv.FONT_HERSHEY_SIMPLEX,max(1,w/850),(255,255,255),max(2,w//500))
+        cv.rectangle(frame,(8,8),(w-9,h-9),(0,200,255),5)
+        if not self.out.isVisible(): self.open_output()
+        self.display(frame)
+    def disconnect_output(self):
+        self.connected=False
+        self.close_output()
+        self.release()
+        self.setEnabled(False)
+        self.say("Ekran odłączony. Usuń kartę i dodaj ekran ponownie.")
+    def geometry_changed(self,*args):
+        if not self.connected: return
+        self.close_output()
+        self.cal=None; self.cal_path=None
+        self.cal_view.set_frame(None); self.cal_view.points=[]
+        g=self.assigned_screen.geometry(); dpr=self.assigned_screen.devicePixelRatio()
+        self.w.setValue(round(g.width()*dpr)); self.h.setValue(round(g.height()*dpr))
+        self.assigned_key=screen_key(self.assigned_screen)
+        self.invalidate_pattern()
+        self.say("Zmieniono geometrię ekranu. Wykonaj nowe zdjęcie kalibracyjne.")
     def display(self,frame):
         self.preview.set_frame(frame); self.out.set_frame(frame)
     def black(self):
         self.timer.stop(); self.mode="black"
         self.display(np.zeros((self.h.value(),self.w.value(),3),np.uint8))
     def show_pattern(self):
+        self.target_screen()
+        if self.before_pattern is not None: self.before_pattern(self)
         self.timer.stop(); self.mode="pattern"
         self.size=self.resolution()
         frame,self.known=pattern(*self.size,self.cols.value(),self.rows.value())
@@ -219,6 +277,7 @@ class Studio(QMainWindow):
     def render(self,frame):
         self.require()
         if frame is None: raise ValueError("Brak klatki.")
+        self.target_screen()
         if not self.out.isVisible(): self.open_output()
         h,w=frame.shape[:2]
         self.matrix=output_matrix(self.H,self.cal_quad,(w,h))
@@ -263,12 +322,23 @@ class Studio(QMainWindow):
             h,w=self.frame.shape[:2]; rh,rw=self.rectified.shape[:2]
             if abs((w/h)/(rw/rh)-1)>.02: self.say("Uwaga: inne proporcje materiału. Obraz zostanie rozciągnięty do obiektu. Najlepiej użyj eksportowanego szablonu.")
             else: self.say("Materiał gotowy. Odtwórz na projektorze.")
-    def play(self):
+    def prepare_restart(self):
+        self.require(); self.target_screen()
+        if self.frame is None: raise ValueError("Wczytaj materiał do odtwarzania.")
+        self.pause()
+        if self.cap is not None:
+            if not self.cap.set(cv.CAP_PROP_POS_FRAMES,0):
+                raise ValueError("Nie można przewinąć filmu do początku.")
+            ok,frame=self.cap.read()
+            if not ok: raise ValueError("Nie można odczytać pierwszej klatki.")
+            self.frame=frame; self.frame_index=0
+        if not self.out.isVisible(): self.open_output()
+    def play(self,epoch=None):
         self.require()
         if self.frame is None: raise ValueError("Wczytaj materiał do odtwarzania.")
         self.mode="media"; self.render(self.frame); self.tabs.setCurrentWidget(self.preview)
         if self.cap is not None:
-            self.video_start=time.monotonic()-self.frame_index/self.fps
+            self.video_start=(time.monotonic() if epoch is None else epoch)-self.frame_index/self.fps
             self.timer.start(max(5,round(500/self.fps)))
     def pause(self): self.timer.stop()
     def tick(self):
@@ -297,19 +367,26 @@ class Studio(QMainWindow):
         if not path: return
         data=dict(version=1,resolution=list(self.size),grid=[self.cols.value(),self.rows.value()],
             ref=self.ref_path,cal=self.cal_path,media=self.media_path,ref_points=self.ref_view.points,
-            cal_points=self.cal_quad.tolist(),screen=self.screen.currentText())
+            cal_points=self.cal_quad.tolist(),screen=self.screen.currentText(),
+            screen_key=screen_key(self.target_screen()),loop=self.loop.isChecked())
         Path(path).write_text(json.dumps(data,indent=2),encoding="utf-8")
     def load_project(self):
         path=self.choose("Otwórz projekt","JSON (*.json)")
         if not path: return
         d=json.loads(Path(path).read_text(encoding="utf-8"))
         if d["version"]!=1: raise ValueError("Nieobsługiwana wersja projektu.")
+        if self.assigned_screen is not None:
+            if d.get("screen_key") is not None and d["screen_key"]!=screen_key(self.target_screen()):
+                raise ValueError("Projekt zapisano dla innego ekranu lub konfiguracji. Wykonaj nową kalibrację.")
+            if d.get("screen_key") is None and d.get("screen")!=self.screen.currentText():
+                raise ValueError("Starszy projekt: wybierz kartę odpowiadającą pierwotnemu ekranowi.")
         self.release(); self.media_path=None; self.frame=None
         self.invalidate()
+        self.loop.setChecked(d.get("loop",True))
         self.w.setValue(d["resolution"][0]); self.h.setValue(d["resolution"][1])
         self.cols.setValue(d["grid"][0]); self.rows.setValue(d["grid"][1])
         i=self.screen.findText(d["screen"])
-        if i>=0: self.screen.setCurrentIndex(i)
+        if i>=0 and self.assigned_screen is None: self.screen.setCurrentIndex(i)
         self.ref_path,self.cal_path=d["ref"],d["cal"]
         self.ref,self.cal=read_image(self.ref_path),read_image(self.cal_path)
         self.ref_view.set_frame(self.ref); self.ref_view.points=d["ref_points"]; self.ref_view.update()
@@ -321,7 +398,124 @@ class Studio(QMainWindow):
     def closeEvent(self,event):
         self.release(); self.out.close(); event.accept()
 
+class MultiStudio(QMainWindow):
+    """One independent Studio and one borderless output per physical display."""
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("3D Mapping Studio | Multi Output 0.2")
+        self.resize(1350,900)
+        self.outputs=[]
+        self.picker_screens=[]
+        root=QWidget(); self.setCentralWidget(root); layout=QVBoxLayout(root)
+        controls=QHBoxLayout(); layout.addLayout(controls)
+        self.picker=QComboBox()
+        controls.addWidget(QLabel("Ekran / projektor")); controls.addWidget(self.picker,1)
+        self.add_button=QPushButton("Dodaj wyjście")
+        self.add_button.clicked.connect(self.add_selected); controls.addWidget(self.add_button)
+        for label,fn in [("Usuń kartę",self.remove_current),("Odtwórz wszystkie od początku",self.play_all),
+                         ("Pauza wszystkich",self.pause_all),("Blackout ALL",self.black_all),
+                         ("Zamknij wszystkie wyjścia",self.close_all)]:
+            b=QPushButton(label); b.clicked.connect(fn); controls.addWidget(b)
+        self.status=QLabel("Każda karta ma własną kalibrację, rozdzielczość i materiał.")
+        self.status.setWordWrap(True); layout.addWidget(self.status)
+        self.channels=QTabWidget(); layout.addWidget(self.channels,1)
+        self.setStyleSheet("QMainWindow,QWidget{background:#191e25;color:#e8eef5;} QPushButton{padding:7px;background:#2b3541;border:1px solid #43505e;} QComboBox{padding:5px;background:#252e38;} QTabBar::tab{padding:9px;background:#29323d;} QTabBar::tab:selected{background:#40596b;}")
+        app=QApplication.instance()
+        app.screenAdded.connect(self.refresh)
+        app.screenRemoved.connect(self.screen_removed)
+        for screen in QApplication.screens():
+            if screen!=QApplication.primaryScreen(): self.add_output(screen)
+        self.refresh()
+
+    def refresh(self,*args):
+        self.picker.clear()
+        used=[o.assigned_screen for o in self.outputs if o.connected]
+        self.picker_screens=[s for s in QApplication.screens() if s not in used]
+        for s in self.picker_screens:
+            suffix=" [główny / ostrożnie]" if s==QApplication.primaryScreen() else ""
+            self.picker.addItem(screen_label(s)+suffix)
+        self.add_button.setEnabled(bool(self.picker_screens))
+
+    def add_selected(self):
+        i=self.picker.currentIndex()
+        if not 0<=i<len(self.picker_screens): return
+        screen=self.picker_screens[i]
+        if screen not in QApplication.screens(): self.refresh(); return
+        if screen==QApplication.primaryScreen():
+            answer=QMessageBox.question(self,"Główny ekran","To ekran główny. Pełnoekranowa projekcja może zasłonić sterowanie. Esc zamyka wyjście. Dodać?")
+            if answer!=QMessageBox.StandardButton.Yes: return
+        self.add_output(screen); self.refresh()
+
+    def add_output(self,screen):
+        if any(o.connected and o.assigned_screen==screen for o in self.outputs): return
+        studio=Studio(assigned_screen=screen)
+        studio.setWindowFlags(Qt.WindowType.Widget)
+        studio.before_pattern=self.isolate_pattern
+        self.outputs.append(studio)
+        index=self.channels.addTab(studio,screen_label(screen))
+        self.channels.setCurrentIndex(index)
+        screen.geometryChanged.connect(studio.geometry_changed)
+        screen.logicalDotsPerInchChanged.connect(studio.geometry_changed)
+
+    def remove_current(self):
+        o=self.channels.currentWidget()
+        if not isinstance(o,Studio): return
+        if QMessageBox.question(self,"Usuń wyjście","Niezapisana kalibracja tej karty zostanie utracona. Usunąć?")!=QMessageBox.StandardButton.Yes: return
+        o.close_output(); o.release()
+        self.channels.removeTab(self.channels.indexOf(o)); self.outputs.remove(o)
+        o.out.close(); o.out.deleteLater(); o.deleteLater()
+        self.refresh()
+
+    def screen_removed(self,screen):
+        for o in self.outputs:
+            if o.connected and o.assigned_screen==screen:
+                o.disconnect_output()
+                i=self.channels.indexOf(o)
+                self.channels.setTabText(i,self.channels.tabText(i)+" [ODŁĄCZONY]")
+        self.refresh()
+        self.status.setText("Odłączone wyjścia wyłączono. Pozostałe kanały zachowują ustawienia.")
+
+    def isolate_pattern(self,active):
+        # Never illuminate the calibration target with another active pattern.
+        for o in self.outputs:
+            if o is not active and o.connected: o.black()
+        self.status.setText("Kalibracja jednego projektora: inne wyjścia zostały wygaszone.")
+
+    def active(self):
+        return [o for o in self.outputs if o.connected]
+
+    def black_all(self):
+        for o in self.active(): o.black()
+        self.status.setText("BLACKOUT: wszystkie aktywne wyjścia wygaszone.")
+
+    def close_all(self):
+        for o in self.active(): o.close_output()
+        self.status.setText("Wszystkie aktywne okna projekcji zamknięte.")
+
+    def pause_all(self):
+        for o in self.active(): o.pause()
+        self.status.setText("Odtwarzanie wstrzymane na wszystkich wyjściach.")
+
+    def play_all(self):
+        ready=[o for o in self.active() if o.H is not None and o.frame is not None]
+        if not ready:
+            self.status.setText("Brak skalibrowanych wyjść z materiałem."); return
+        try:
+            self.black_all()
+            for o in ready: o.prepare_restart()
+            epoch=time.monotonic()
+            for o in ready: o.play(epoch)
+        except (ValueError,OSError,cv.error,RuntimeError) as e:
+            self.black_all()
+            self.status.setText(f"Nie uruchomiono pokazu: {e}"); return
+        self.status.setText(f"Uruchomiono {len(ready)} wyjść ze wspólnym zegarem. Pominięto {len(self.active())-len(ready)} niegotowych.")
+
+    def closeEvent(self,event):
+        for o in self.outputs:
+            o.release(); o.out.close()
+        event.accept()
+
 if __name__=="__main__":
     app=QApplication(sys.argv)
-    win=Studio(); win.show()
+    win=MultiStudio(); win.show()
     sys.exit(app.exec())

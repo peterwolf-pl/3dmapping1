@@ -36,3 +36,16 @@ Synthetic calibration, identity warp, invalid points, missing markers and output
 - Video is silent, CPU-decoded and rendered; 4K and high frame rates depend on hardware. Blackout stops playback. The project saves geometry and source paths, not a rendered show.
 - Use a front-facing camera for a physically proportionate template, or adjust the animation canvas externally. The rectified image aspect is estimated from image-space edge lengths, not physical measurements.
 - Optical illusions depend on viewing position, surface reflectance and ambient light. The projector cannot reveal the real space behind closed doors.
+
+
+## Multi-output mode (0.2)
+
+The application now starts with one independent tab per external monitor/projector. Use **Dodaj wyjście** to add another available extended display; the primary display requires confirmation. Each output owns its own calibration, source image, media decoder, resolution, timer, preview and full-screen window. There is no application-defined fixed display count. Physical output count depends on your computer, adapters, OS and GPU.
+
+- Use **Identyfikuj** to confirm the physical output. Calibrate each projector separately. Displaying a calibration pattern blacks out other channels to avoid marker interference.
+- **Odtwórz wszystkie od początku** starts all calibrated channels with loaded media using one monotonic clock. **Pauza wszystkich**, **Blackout ALL** and **Zamknij wszystkie wyjścia** act on all connected channels. Esc closes only its own output. Other channels can also run independently.
+- Save/load the JSON project separately in each tab. New projects record display identity and geometry and reject a mismatch; old projects are accepted on matching legacy display labels. Source files are still referenced by path.
+- Screen disconnection closes and disables that output. Remove its tab and add the reconnected display; restore its saved project only if the display configuration matches, and verify the physical outline. Geometry changes invalidate calibration and require a new calibration photograph.
+- Set the actual projector raster if OS-reported logical geometry times device pixel ratio differs from it. Disable mirroring and keep the controller on a different display.
+- Shared-clock playback is best effort, not frame-locked/genlocked. Independent videos may have different durations and loop independently. Overlapping projection edge blending, multi-output project bundles and a shared panoramic canvas are not implemented. CPU decoding and warping limit concurrent resolution/frame rate.
+
