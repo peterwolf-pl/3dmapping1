@@ -23,8 +23,10 @@ def valid_pins(value):
     nxt=np.roll(edges,-1,axis=0)
     return bool(np.all(edges[:,0]*nxt[:,1]-edges[:,1]*nxt[:,0]>1e-5))
 
+MOTIONS=("none","fade","hop","left","right","up","down")
+
 def default_text():
-    return dict(text="Twój tekst",font="Arial",size=48,color="#ffffff",opacity=100,
+    return dict(link="",enter="none",exit="none",enter_ms=600,exit_ms=600,text="Twój tekst",font="Arial",size=48,color="#ffffff",opacity=100,
                 pins=unit_quad(),stretch_x=100,stretch_y=100,space="mapped",rotation=0,x=10,y=75,width=80,height=20,align="center",bold=False,italic=False,
                 background=False,bg_color="#000000",bg_opacity=50)
 
@@ -50,9 +52,12 @@ def normalize_light(raw):
 
 def normalize_text(raw):
     d=sanitize(raw,default_text(),("color","bg_color"),
-        (("stretch_x",5,500),("stretch_y",5,500),("size",8,400),("opacity",0,100),("rotation",-360,360),("width",1,100),
+        (("enter_ms",50,60000),("exit_ms",50,60000),("stretch_x",5,500),("stretch_y",5,500),("size",8,400),("opacity",0,100),("rotation",-360,360),("width",1,100),
          ("height",1,100),("bg_opacity",0,100)),("bold","italic","background"))
     if isinstance(raw,dict):
+        if isinstance(raw.get("link"),str): d["link"]=raw["link"][:64]
+        for key in ("enter","exit"):
+            if raw.get(key) in MOTIONS: d[key]=raw[key]
         if valid_pins(raw.get("pins")): d["pins"]=np.asarray(raw["pins"],float).tolist()
         if raw.get("space")=="projector": d["space"]="projector"
         for k in ("x","y"):

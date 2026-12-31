@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButt
 from playlist import project_playlist
 from PySide6.QtCore import QSignalBlocker
 from clip_effects import default_style, normalize_styles, build_light
-from effects_ui import LightDialog, TextDialog, make_text_overlay, apply_text_overlay
+from effects_ui import LightDialog, TextDialog, cache_layers, draw_layers, animated
 from session import SessionStore, session_path, profile_key, KeepAwake
 from mapping import pattern,quad,rectangle,estimate,rectified_size,rectify,output_matrix,warp,overlay,project,detect
 
@@ -330,21 +330,30 @@ class Studio(QMainWindow):
         h,w=frame.shape[:2]
         self.matrix=output_matrix(self.H,self.cal_quad,(w,h))
         light=overlay_cache=None
+        elapsed=0.
+        duration=None
         if self.mode=="media" and 0<=self.clip_index<len(self.clip_styles):
             style=self.clip_styles[self.clip_index]
             corners=project(self.cal_quad,self.H)
             key=(self.size,(w,h),tuple(corners.ravel()),json.dumps(style,sort_keys=True))
             if key!=self.effect_key:
-                self.text_cache=make_text_overlay((w,h),style["texts"])
-                self.projector_cache=make_text_overlay(self.size,style["texts"],"projector")
+                self.text_cache=cache_layers((w,h),style["texts"])
+                self.projector_cache=cache_layers(self.size,style["texts"],"projector")
                 self.light_cache=build_light(self.size,corners,style["light"],self.matrix,(w,h)) if style["light"]["enabled"] else None
                 self.effect_key=key
-            frame=apply_text_overlay(frame,self.text_cache)
+            if self.cap is None:
+                elapsed=self.still_elapsed
+                duration=self.still_seconds.value()
+            else:
+                elapsed=self.frame_index/self.fps
+                count=self.cap.get(cv.CAP_PROP_FRAME_COUNT)
+                if np.isfinite(count) and count>1: duration=(count-1)/self.fps
+            frame=draw_layers(frame,self.text_cache,elapsed,duration)
             overlay_cache=self.projector_cache
             light=self.light_cache
         result=warp(frame,self.matrix,self.size)
         if light is not None: result=cv.add(result,light)
-        self.display(apply_text_overlay(result,overlay_cache))
+        self.display(draw_layers(result,overlay_cache,elapsed,duration))
     def clear_effect_cache(self):
         self.projector_cache=self.effect_key=self.light_cache=self.text_cache=None
     def effects_changed(self,row):
@@ -375,11 +384,11 @@ class Studio(QMainWindow):
                     if not ok: frame=None
                 finally: cap.release()
         corners=project(self.cal_quad,self.H) if self.H is not None else None
-        d=TextDialog(self.clip_styles[row]["texts"],frame,self,self.size,corners,self.clip_styles[row]["light"])
+        d=TextDialog(self.clip_styles[row]["texts"],frame,self,self.size,corners,self.clip_styles[row]["light"],self.playlist,self.clip_styles,row)
         if d.exec()!=d.DialogCode.Accepted: return
-        self.clip_styles[row]["texts"]=d.result_settings()
+        d.apply_to(self.clip_styles)
         self.effects_changed(row)
-        self.say("Zapisano warstwy tekstowe wybranej pozycji.")
+        self.say("Zapisano teksty, animacje i przypisania do plików.")
     def test_outline(self):
         self.require(); self.timer.stop(); self.mode="outline"
         h,w=self.rectified.shape[:2]; img=np.zeros((h,w,3),np.uint8)
@@ -571,7 +580,11 @@ class Studio(QMainWindow):
         if self.mode!="media" or self.H is None: self.timer.stop(); return
         try:
             if self.cap is None:
-                if time.monotonic()-self.video_start>=self.still_seconds.value(): self.advance_clip()
+                self.still_elapsed=max(0.,time.monotonic()-self.video_start)
+                total=self.still_seconds.value()
+                if any(animated(t) for t in self.clip_styles[self.clip_index]["texts"]):
+                    self.render(self.frame)
+                if self.still_elapsed>=total: self.advance_clip()
                 return
             desired=int((time.monotonic()-self.video_start)*self.fps)
             if desired<=self.frame_index: return

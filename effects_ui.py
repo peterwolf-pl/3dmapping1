@@ -1,7 +1,9 @@
 """Qt editors and cached source-space text rasterization."""
 import math
+from uuid import uuid4
+from copy import deepcopy
 from PySide6.QtWidgets import QDoubleSpinBox, QScrollArea, QWidget
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPointF, QTimer, QElapsedTimer
 from PySide6.QtGui import QTransform, QPen, QPolygonF
 from clip_effects import unit_quad, valid_pins
 from pathlib import Path
@@ -197,6 +199,56 @@ def apply_text_overlay(frame,cache):
     roi[:]=np.rint(roi.astype(np.float32)*inv+fg).clip(0,255).astype(np.uint8)
     return out
 
+def animated(t):
+    return any(t.get(k,"none")!="none" for k in ("enter","exit"))
+
+def cache_layers(size,texts,space="mapped"):
+    # Keep one composited raster for static clips, preserve layer order for motion.
+    layers=[normalize_text(t) for t in texts if t.get("space","mapped")==space]
+    if not any(map(animated,layers)):
+        return make_text_overlay(size,layers,space)
+    return [(t,make_text_overlay(size,[t],space)) for t in layers]
+
+def motion(t,elapsed,duration):
+    start=t["enter_ms"]/1000 if t["enter"]!="none" else 0
+    end=t["exit_ms"]/1000 if t["exit"]!="none" else 0
+    if duration is not None and start+end>duration:
+        factor=max(0,duration)/(start+end)
+        start*=factor
+        end*=factor
+    if start and elapsed<start:
+        mode=t["enter"]
+        progress=max(0,elapsed/start)
+    elif end and duration is not None and elapsed>duration-end:
+        mode=t["exit"]
+        progress=max(0,(duration-elapsed)/end)
+    else:
+        return 1.,0.,0.
+    a=progress*progress*(3-2*progress)
+    if mode=="hop":
+        return a,0.,(1-progress)**2*math.cos(progress*math.pi*3)
+    dx,dy={"left":(-1,0),"right":(1,0),"up":(0,-1),"down":(0,1)}.get(mode,(0,0))
+    return a,dx*(1-a),dy*(1-a)
+
+def draw_layers(frame,cache,elapsed,duration):
+    if not isinstance(cache,list): return apply_text_overlay(frame,cache)
+    out=frame.copy()
+    height,width=frame.shape[:2]
+    for layer,raster in cache:
+        if raster is None: continue
+        a,dx,dy=motion(layer,elapsed,duration)
+        if a<=0: continue
+        x,y,w,h,inv,fg=raster
+        x+=round(dx*width*.15)
+        y+=round(dy*height*.15)
+        l,r=max(0,x),min(width,x+w)
+        top,bottom=max(0,y),min(height,y+h)
+        if l>=r or top>=bottom: continue
+        sl=np.s_[top-y:bottom-y,l-x:r-x]
+        roi=out[top:bottom,l:r]
+        roi[:]=np.rint(roi*(1-a*(1-inv[sl]))+a*fg[sl]).clip(0,255).astype(np.uint8)
+    return out
+
 class Placement(QLabel):
     def __init__(self,editor):
         super().__init__()
@@ -288,11 +340,20 @@ class Placement(QLabel):
         self.drag=None
 
 class TextDialog(QDialog):
-    def __init__(self,texts,frame,parent=None,output=(1920,1080),corners=None,light=None):
+    def __init__(self,texts,frame,parent=None,output=(1920,1080),corners=None,light=None,playlist=None,styles=None,row=0):
         super().__init__(parent)
         self.setWindowTitle("Warstwy tekstowe wybranego filmu / zdjęcia")
         self.resize(820,740)
         self.layers=[normalize_text(t) for t in texts]; self.index=-1; self.loading=False
+        self.row=row
+        self.assignments={}
+        self.original_links=set()
+        for t in self.layers:
+            link=t["link"] or uuid4().hex
+            t["link"]=link
+            self.original_links.add(link)
+            self.assignments[link]={row}|{j for j,style in enumerate(styles or [])
+                if any(other.get("link")==link for other in style["texts"])}
         if frame is None: frame=np.full((720,1280,3),38,np.uint8)
         h,w=frame.shape[:2]
         self.preview_frame=cv.resize(frame,scaled_size((w,h),680,370),interpolation=cv.INTER_AREA)
@@ -305,7 +366,53 @@ class TextDialog(QDialog):
             if light and light.get("enabled"):
                 settings=dict(light,guard=round(light["guard"]*ow/output[0]))
                 self.light=build_light(self.raster,self.target,settings)
-        root=QVBoxLayout(self)
+        layout=QHBoxLayout(self)
+        root=QVBoxLayout()
+        layout.addLayout(root,1)
+        side=QVBoxLayout()
+        layout.addLayout(side)
+        side.addWidget(QLabel("Wyświetl ten blok na plikach"))
+        self.files=QListWidget()
+        self.files.setMinimumWidth(240)
+        side.addWidget(self.files,1)
+        for i,path in enumerate(playlist or ["Bieżący materiał"]):
+            item=QListWidgetItem(f"{i+1:02d}  {Path(path).name}")
+            item.setToolTip(path)
+            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            self.files.addItem(item)
+        self.files.itemChanged.connect(self.assign)
+        self.target_buttons=[]
+        for title,all_rows in [("Wszystkie pliki",True),("Tylko bieżący plik",False)]:
+            b=QPushButton(title)
+            b.clicked.connect(lambda _,all_rows=all_rows:self.set_targets(all_rows))
+            self.target_buttons.append(b)
+            side.addWidget(b)
+        note=QLabel("Zmiany wspólnego bloku dotyczą wszystkich zaznaczonych plików.")
+        note.setWordWrap(True)
+        side.addWidget(note)
+        self.anim={}
+        for key,title in [("enter","Wejście"),("exit","Wyjście")]:
+            side.addWidget(QLabel(title))
+            combo=QComboBox()
+            for code,label in [("none","Brak"),("fade","Fade In" if key=="enter" else "Fade Out"),
+                    ("hop","Hop In" if key=="enter" else "Hop Out"),("left","Lewa strona"),
+                    ("right","Prawa strona"),("up","Góra"),("down","Dół")]:
+                combo.addItem(label,code)
+            duration=spin(50,60000,600," ms")
+            duration.setSingleStep(50)
+            combo.currentIndexChanged.connect(self.changed)
+            duration.valueChanged.connect(self.changed)
+            side.addWidget(combo)
+            side.addWidget(duration)
+            self.anim[key]=(combo,duration)
+        self.demo=QTimer(self)
+        self.demo.setInterval(33)
+        self.clock=QElapsedTimer()
+        self.demo.timeout.connect(self.demo_tick)
+        self.demo_button=QPushButton("Podgląd wejścia i wyjścia")
+        self.demo_button.clicked.connect(self.start_demo)
+        side.addWidget(self.demo_button)
+        self.finished.connect(lambda _: self.demo.stop())
         self.preview=Placement(self)
         root.addWidget(self.preview,0,Qt.AlignmentFlag.AlignCenter)
         tools=QHBoxLayout()
@@ -377,6 +484,16 @@ class TextDialog(QDialog):
         if self.loading: return
         self.index=i; valid=0<=i<len(self.layers); self.loading=True
         for b in [self.space,self.text,self.font,self.align,*self.colors.values(),*self.spins.values(),*self.checks.values()]: b.setEnabled(valid)
+        for b in [self.files,*self.target_buttons]: b.setEnabled(valid)
+        targets=self.assignments[self.layers[i]["link"]] if valid else set()
+        for j in range(self.files.count()):
+            self.files.item(j).setCheckState(Qt.CheckState.Checked if j in targets else Qt.CheckState.Unchecked)
+        for key,(combo,duration) in self.anim.items():
+            combo.setEnabled(valid)
+            duration.setEnabled(valid)
+            if valid:
+                combo.setCurrentIndex(combo.findData(self.layers[i][key]))
+                duration.setValue(self.layers[i][key+"_ms"])
         if valid:
             t=self.layers[i]; self.text.setPlainText(t["text"]); self.font.setCurrentFont(QFont(t["font"]))
             self.space.setCurrentIndex(self.space.findData(t["space"]))
@@ -390,6 +507,10 @@ class TextDialog(QDialog):
         t=normalize_text(dict(pins=self.layers[self.index]["pins"],space=self.space.currentData(),text=self.text.toPlainText(),font=self.font.currentFont().family(),align=self.align.currentData(),
             **{k:b.text() for k,b in self.colors.items()},**{k:b.value() for k,b in self.spins.items()},
             **{k:b.isChecked() for k,b in self.checks.items()}))
+        t["link"]=self.layers[self.index]["link"]
+        for key,(combo,duration) in self.anim.items():
+            t[key]=combo.currentData()
+            t[key+"_ms"]=duration.value()
         self.layers[self.index]=t
         self.list.item(self.index).setText(f"{self.index+1:02d}  "+(t["text"].replace("\n"," ")[:45] or "(pusty tekst)"))
         self.update_preview()
@@ -399,17 +520,41 @@ class TextDialog(QDialog):
         self.select(self.index)
 
     def add_layer(self):
-        self.layers.append(default_text()); self.refresh(len(self.layers)-1)
+        link=uuid4().hex
+        self.assignments[link]={self.row}
+        self.layers.append(dict(default_text(),link=link)); self.refresh(len(self.layers)-1)
     def remove_layer(self):
         if 0<=self.index<len(self.layers):
+            link=self.layers[self.index]["link"]
+            if len(self.assignments[link])>1 and QMessageBox.question(self,"Usuń blok",
+                    "Usunąć wspólny blok ze wszystkich przypisanych plików?")!=QMessageBox.StandardButton.Yes:
+                return
             i=self.index; self.layers.pop(i); self.refresh(i)
     def move(self,delta):
         i=self.index; j=i+delta
         if 0<=i<len(self.layers) and 0<=j<len(self.layers):
             self.layers[i],self.layers[j]=self.layers[j],self.layers[i]; self.refresh(j)
-    def update_preview(self):
+    def start_demo(self):
+        if self.index<0: return
+        t=self.layers[self.index]
+        self.demo_duration=.7+sum(t[k+"_ms"]/1000 for k in ("enter","exit") if t[k]!="none")
+        self.clock.start()
+        self.demo.start()
+        self.demo_tick()
+
+    def demo_tick(self):
+        seconds=self.clock.elapsed()/1000
+        self.update_preview(seconds if seconds<self.demo_duration else None)
+
+    def update_preview(self,seconds=None):
+        if seconds is None: self.demo.stop()
+        def composite(frame,space):
+            h,w=frame.shape[:2]
+            if seconds is None:
+                return apply_text_overlay(frame,make_text_overlay((w,h),self.layers,space))
+            return draw_layers(frame,cache_layers((w,h),self.layers,space),seconds,self.demo_duration)
         h,w=self.preview_frame.shape[:2]
-        image=apply_text_overlay(self.preview_frame,make_text_overlay((w,h),self.layers))
+        image=composite(self.preview_frame,"mapped")
         if self.index>=0 and self.layers[self.index]["space"]=="projector":
             ow,oh=self.raster
             if self.target is None:
@@ -419,8 +564,40 @@ class TextDialog(QDialog):
                 matrix=cv.getPerspectiveTransform(src,self.target)
                 image=cv.warpPerspective(image,matrix,self.raster)
                 if self.light is not None: image=cv.add(image,self.light)
-            image=apply_text_overlay(image,make_text_overlay(self.raster,self.layers,"projector"))
+            image=composite(image,"projector")
         self.preview.setFixedSize(image.shape[1],image.shape[0])
         self.preview.setPixmap(pixmap(image))
+    def assign(self,item):
+        if self.loading or self.index<0: return
+        selected=self.assignments[self.layers[self.index]["link"]]
+        j=self.files.row(item)
+        if item.checkState()==Qt.CheckState.Checked: selected.add(j)
+        else: selected.discard(j)
+
+    def set_targets(self,all_rows):
+        for j in range(self.files.count()):
+            self.files.item(j).setCheckState(Qt.CheckState.Checked if all_rows or j==self.row else Qt.CheckState.Unchecked)
+
+    def accept(self):
+        for i,t in enumerate(self.layers):
+            if not self.assignments[t["link"]]:
+                self.list.setCurrentRow(i)
+                QMessageBox.warning(self,"Pliki","Wybierz przynajmniej jeden plik albo usuń blok.")
+                return
+        super().accept()
+
+    def apply_to(self,styles):
+        for i,style in enumerate(styles):
+            chosen={t["link"]:deepcopy(t) for t in self.layers if i in self.assignments[t["link"]]}
+            if i==self.row:
+                style["texts"]=list(chosen.values())
+                continue
+            result=[]
+            for old in style["texts"]:
+                link=old.get("link")
+                if link in chosen: result.append(chosen.pop(link))
+                elif link not in self.original_links: result.append(old)
+            style["texts"]=result+list(chosen.values())
+
     def result_settings(self): return [dict(t) for t in self.layers]
 
