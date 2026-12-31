@@ -9,6 +9,8 @@ from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
     QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox,QListWidget)
 from playlist import next_index, project_playlist
+from clip_effects import default_style, normalize_styles, build_light
+from effects_ui import LightDialog, TextDialog, make_text_overlay, apply_text_overlay
 from session import SessionStore, session_path, profile_key, KeepAwake
 from mapping import pattern,quad,rectangle,estimate,rectified_size,rectify,output_matrix,warp,overlay,project,detect
 
@@ -91,7 +93,7 @@ def screen_label(screen):
 class Studio(QMainWindow):
     def __init__(self,assigned_screen=None):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | 0.4")
+        self.setWindowTitle("3D Mapping Studio | 0.5")
         self.assigned_screen=assigned_screen
         self.assigned_key=screen_key(assigned_screen) if assigned_screen is not None else None
         self.connected=True
@@ -102,6 +104,7 @@ class Studio(QMainWindow):
         self.cap=None; self.frame=None; self.mode="black"; self.loaded_screen=None
         self.fps=30.; self.video_start=0.; self.frame_index=-1
         self.playlist=[]; self.clip_index=-1
+        self.clip_styles=[]; self.effect_key=None; self.light_cache=None; self.text_cache=None
         self.still_elapsed=0.; self.finished=False
         self.size=(1920,1080); self.known={}
         self.out=Projector()
@@ -168,6 +171,10 @@ class Studio(QMainWindow):
             bar.addWidget(self.button(title,fn))
         bar.addWidget(QLabel("Zdjęcia (s)")); bar.addWidget(self.still_seconds)
         bar=QHBoxLayout(); root.addLayout(bar)
+        bar.addWidget(self.button("Oświetlenie peryferii...",self.edit_light))
+        bar.addWidget(self.button("Warstwy tekstowe...",self.edit_text))
+        bar.addStretch()
+        bar=QHBoxLayout(); root.addLayout(bar)
         bar.addWidget(self.button("Zapisz projekt JSON",self.save_project)); bar.addWidget(self.button("Otwórz projekt JSON",self.load_project))
         root.addWidget(self.status)
         self.setStyleSheet("QWidget{background:#191e25;color:#e8eef5;font-size:13px;} QPushButton{background:#2b3541;border:1px solid #43505e;padding:8px;border-radius:4px;} QPushButton:hover{background:#3c5264;} QComboBox,QSpinBox{background:#252e38;padding:5px;} QTabBar::tab{padding:10px;background:#252e38;} QTabBar::tab:selected{background:#3b4e5e;}")
@@ -183,6 +190,7 @@ class Studio(QMainWindow):
     def say(self,s): self.status.setText(s)
     def invalidate(self,*args):
         self.H=self.matrix=self.cal_quad=self.rectified=None
+        self.clear_effect_cache()
         self.asset.set_frame(None)
         self.black()
         self.say("Zmieniono geometrię. Oblicz kalibrację ponownie.")
@@ -319,7 +327,54 @@ class Studio(QMainWindow):
         if not self.out.isVisible(): self.open_output()
         h,w=frame.shape[:2]
         self.matrix=output_matrix(self.H,self.cal_quad,(w,h))
-        self.display(warp(frame,self.matrix,self.size))
+        light=None
+        if self.mode=="media" and 0<=self.clip_index<len(self.clip_styles):
+            style=self.clip_styles[self.clip_index]
+            corners=project(self.cal_quad,self.H)
+            key=(self.size,(w,h),tuple(corners.ravel()),json.dumps(style,sort_keys=True))
+            if key!=self.effect_key:
+                self.text_cache=make_text_overlay((w,h),style["texts"])
+                self.light_cache=build_light(self.size,corners,style["light"],self.matrix,(w,h)) if style["light"]["enabled"] else None
+                self.effect_key=key
+            frame=apply_text_overlay(frame,self.text_cache)
+            light=self.light_cache
+        result=warp(frame,self.matrix,self.size)
+        if light is not None: result=cv.add(result,light)
+        self.display(result)
+    def clear_effect_cache(self):
+        self.effect_key=self.light_cache=self.text_cache=None
+    def effects_changed(self,row):
+        self.clear_effect_cache(); self.refresh_queue(row)
+        if self.mode=="media" and self.frame is not None and self.out.isVisible(): self.render(self.frame)
+    def edit_light(self):
+        row=self.queue.currentRow()
+        if not 0<=row<len(self.playlist): raise ValueError("Zaznacz pozycję playlisty.")
+        corners=project(self.cal_quad,self.H) if self.H is not None else None
+        d=LightDialog(self.playlist,self.clip_styles,row,self.size,corners,self)
+        if d.exec()!=d.DialogCode.Accepted: return
+        effect,indices=d.result_settings()
+        for i in indices: self.clip_styles[i]["light"]=dict(effect)
+        self.effects_changed(row)
+        self.say(f"Oświetlenie zapisane dla {len(indices)} pozycji playlisty.")
+    def edit_text(self):
+        row=self.queue.currentRow()
+        if not 0<=row<len(self.playlist): raise ValueError("Zaznacz pozycję playlisty.")
+        frame=self.frame if self.clip_index==row else None
+        if frame is None:
+            path=self.playlist[row]
+            if Path(path).suffix.lower() in (".png",".jpg",".jpeg",".bmp",".webp",".tif",".tiff"):
+                frame=cv.imread(path)
+            else:
+                cap=cv.VideoCapture(path)
+                try:
+                    ok,frame=cap.read()
+                    if not ok: frame=None
+                finally: cap.release()
+        d=TextDialog(self.clip_styles[row]["texts"],frame,self)
+        if d.exec()!=d.DialogCode.Accepted: return
+        self.clip_styles[row]["texts"]=d.result_settings()
+        self.effects_changed(row)
+        self.say("Zapisano warstwy tekstowe wybranej pozycji.")
     def test_outline(self):
         self.require(); self.timer.stop(); self.mode="outline"
         h,w=self.rectified.shape[:2]; img=np.zeros((h,w,3),np.uint8)
@@ -344,7 +399,9 @@ class Studio(QMainWindow):
         self.queue.clear()
         for i,path in enumerate(self.playlist):
             marker="▶ " if i==self.clip_index else "   "
-            self.queue.addItem(f"{marker}{i+1:02d}  {Path(path).name}")
+            style=self.clip_styles[i] if i<len(self.clip_styles) else default_style()
+            flags=(" [LIGHT]" if style["light"]["enabled"] else "")+(" [TEXT]" if style["texts"] else "")
+            self.queue.addItem(f"{marker}{i+1:02d}  {Path(path).name}{flags}")
             self.queue.item(i).setToolTip(path)
         if self.playlist: self.queue.setCurrentRow(max(0,min(row,len(self.playlist)-1)))
 
@@ -376,6 +433,7 @@ class Studio(QMainWindow):
         if not paths: return
         was_empty=not self.playlist
         self.playlist.extend(paths)
+        self.clip_styles.extend(default_style() for _ in paths)
         self.refresh_queue(len(self.playlist)-len(paths))
         if was_empty:
             self.black(); self.select_clip(0); self.tabs.setCurrentWidget(self.asset)
@@ -385,6 +443,8 @@ class Studio(QMainWindow):
         i=self.queue.currentRow(); j=i+delta
         if not (0<=i<len(self.playlist) and 0<=j<len(self.playlist)): return
         self.playlist[i],self.playlist[j]=self.playlist[j],self.playlist[i]
+        self.clip_styles[i],self.clip_styles[j]=self.clip_styles[j],self.clip_styles[i]
+        self.clear_effect_cache()
         if self.clip_index==i: self.clip_index=j
         elif self.clip_index==j: self.clip_index=i
         self.refresh_queue(j)
@@ -397,12 +457,14 @@ class Studio(QMainWindow):
             self.asset.set_frame(None)
         elif i<self.clip_index: self.clip_index-=1
         self.playlist.pop(i)
+        self.clip_styles.pop(i); self.clear_effect_cache()
         self.refresh_queue(i)
         self.say(f"Playlista: {len(self.playlist)} plików.")
 
     def clear_playlist(self):
         self.black(); self.release()
-        self.playlist=[]; self.clip_index=-1; self.frame=None; self.media_path=None
+        self.playlist=[]; self.clip_styles=[]; self.clear_effect_cache()
+        self.clip_index=-1; self.frame=None; self.media_path=None
         self.asset.set_frame(None); self.refresh_queue()
 
     def play_selected(self):
@@ -485,7 +547,7 @@ class Studio(QMainWindow):
             cal_points=self.cal_view.points,solution_quad=None if self.cal_quad is None else self.cal_quad.tolist(),
             homography=None if self.H is None else self.H.tolist(),
             rectified_size=None if self.rectified is None else [self.rectified.shape[1],self.rectified.shape[0]],
-            playlist=list(self.playlist),media=self.media_path,clip_index=self.clip_index,
+            playlist=list(self.playlist),clip_styles=normalize_styles(self.clip_styles,len(self.playlist)),media=self.media_path,clip_index=self.clip_index,
             selected_row=self.queue.currentRow(),loop=self.loop.isChecked(),
             still_seconds=self.still_seconds.value(),tab=self.tabs.currentIndex())
 
@@ -531,7 +593,8 @@ class Studio(QMainWindow):
             except (ValueError,TypeError,KeyError,cv.error) as e:
                 warnings.append(f"Nie przywrócono kalibracji: {e}")
         self.playlist=project_playlist(d)
-        self.refresh_queue(0)
+        self.clip_styles=normalize_styles(d.get('clip_styles'),len(self.playlist))
+        self.clear_effect_cache(); self.refresh_queue(0)
         if self.playlist:
             i=d.get("clip_index",0)
             i=i if isinstance(i,int) and 0<=i<len(self.playlist) else 0
@@ -550,7 +613,7 @@ class Studio(QMainWindow):
             ref=self.ref_path,cal=self.cal_path,media=self.media_path,ref_points=self.ref_view.points,
             cal_points=self.cal_quad.tolist(),screen=self.screen.currentText(),
             screen_key=screen_key(self.target_screen()),loop=self.loop.isChecked(),
-            playlist=self.playlist,still_seconds=self.still_seconds.value())
+            playlist=self.playlist,clip_styles=self.clip_styles,still_seconds=self.still_seconds.value())
         Path(path).write_text(json.dumps(data,indent=2),encoding="utf-8")
     def load_project(self):
         path=self.choose("Otwórz projekt","JSON (*.json)")
@@ -577,7 +640,8 @@ class Studio(QMainWindow):
         self.cal_view.set_frame(overlay(self.cal,self.known)); self.cal_view.points=d["cal_points"]; self.cal_view.update()
         self.calibrate()
         self.playlist=project_playlist(d)
-        self.refresh_queue(0)
+        self.clip_styles=normalize_styles(d.get('clip_styles'),len(self.playlist))
+        self.clear_effect_cache(); self.refresh_queue(0)
         if self.playlist: self.select_clip(0)
         self.say("Projekt odtworzony. Sprawdź ustawienia ekranu i obrys przed projekcją.")
     def closeEvent(self,event):
@@ -587,7 +651,7 @@ class MultiStudio(QMainWindow):
     """One independent Studio and one borderless output per physical display."""
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | Multi Output 0.4")
+        self.setWindowTitle("3D Mapping Studio | Multi Output 0.5")
         self.resize(1350,900)
         self.outputs=[]
         self.picker_screens=[]
