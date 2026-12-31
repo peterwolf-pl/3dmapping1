@@ -1,4 +1,5 @@
 """Clip-specific effects, normalized JSON settings and projector-space lighting."""
+from framing import normalize_crop
 import math
 import re
 import cv2 as cv
@@ -30,7 +31,7 @@ def default_text():
                 pins=unit_quad(),stretch_x=100,stretch_y=100,space="mapped",rotation=0,x=10,y=75,width=80,height=20,align="center",bold=False,italic=False,
                 background=False,bg_color="#000000",bg_opacity=50)
 
-def default_style(): return dict(freeze=None,reverse=False,first=0,end=0,speed=1.,photo_seconds=None,included=True,light=default_light(),texts=[])
+def default_style(): return dict(crop=None,freeze=None,reverse=False,first=0,end=0,speed=1.,photo_seconds=None,included=True,light=default_light(),texts=[])
 
 def sanitize(raw,defaults,colors,numbers,booleans):
     d=dict(defaults)
@@ -91,7 +92,7 @@ def normalize_styles(raw,count):
         if transition not in ("cut","fade","black","in","out"): transition="cut"
         ms=v.get("fade_ms",800)
         if type(ms) is not int or not 50<=ms<=30000: ms=800
-        result.append(dict(transition=transition,fade_ms=ms,**trims,freeze=freeze,reverse=reverse,speed=speed,photo_seconds=seconds,included=v.get("included",True) is not False,light=normalize_light(v.get("light")),
+        result.append(dict(crop=normalize_crop(v.get("crop")),transition=transition,fade_ms=ms,**trims,freeze=freeze,reverse=reverse,speed=speed,photo_seconds=seconds,included=v.get("included",True) is not False,light=normalize_light(v.get("light")),
                            texts=[normalize_text(t) for t in texts if isinstance(t,dict)] if isinstance(texts,list) else []))
     return result
 

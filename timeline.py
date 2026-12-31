@@ -363,9 +363,10 @@ class Timeline(QWidget):
             o.tabs.setCurrentWidget(o.preview)
         else:
             from effects_ui import cache_layers,draw_layers
-            h,w=o.frame.shape[:2]
+            frame=o.framed(o.frame,i)
+            h,w=frame.shape[:2]
             layers=cache_layers((w,h),o.clip_styles[i]["texts"])
-            o.asset.set_frame(draw_layers(o.frame,layers,seconds,self.clips[i][1]))
+            o.asset.set_frame(draw_layers(frame,layers,seconds,self.clips[i][1]))
             o.tabs.setCurrentWidget(o.asset)
 
     def changed(self,i):
@@ -555,7 +556,7 @@ class Timeline(QWidget):
         old=o.show_fx.titles[j] if j is not None else None
         layer=old["layer"] if old else dict(space="projector",enter="fade",exit="fade")
         corners=project(o.cal_quad,o.H) if o.H is not None else None
-        d=TextDialog([layer],o.frame,o,o.size,corners,standalone=True)
+        d=TextDialog([layer],o.framed(o.frame,o.clip_index),o,o.size,corners,standalone=True)
         d.restore_guides(o.guide_settings)
         if d.exec()!=d.DialogCode.Accepted: return
         o.guide_settings=d.guide_settings()

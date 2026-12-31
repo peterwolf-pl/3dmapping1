@@ -56,7 +56,7 @@ class MultiOutputTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             path=str(Path(temp)/"door.png")
             self.assertTrue(cv.imwrite(path,np.zeros((24,32,3),np.uint8)))
-            with patch("app.QFileDialog.getOpenFileNames",return_value=([path],"")):
+            with patch("app.QFileDialog.getOpenFileNames",return_value=([path],"")), patch("app.CropDialog.exec",return_value=1):
                 output.load_media()
             self.assertIn("door.png",output.queue.item(0).text())
             self.assertEqual(output.clip_index,0)

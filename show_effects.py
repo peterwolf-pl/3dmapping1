@@ -60,7 +60,7 @@ class ShowEffects:
         from clip_effects import build_light
         s=o.clip_styles[i]
         path=o.playlist[i]
-        key=(path,repr(s),o.size,o.H.tobytes(),o.cal_quad.tobytes())
+        key=(path,repr(s),o.target_ratio(),o.size,o.H.tobytes(),o.cal_quad.tobytes())
         if key==self.next_key: return self.target
         if o.is_still(i) and s.get("freeze") is None:
             image=cv.imread(path)
@@ -72,6 +72,7 @@ class ShowEffects:
                 _,image=cap.read()
             finally: cap.release()
         if image is None: return None
+        image=o.framed(image,i)
         h,w=image.shape[:2]
         matrix=output_matrix(o.H,o.cal_quad,(w,h))
         duration=o.timeline.duration(i)

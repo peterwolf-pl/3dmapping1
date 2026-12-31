@@ -9,6 +9,7 @@ from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
     QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox,QListWidget)
 from panels import Panels
+from framing import CropDialog,cropped,normalize_crop
 from show_effects import ShowEffects,normalize_titles
 from timeline import Timeline,bounds,source_frame
 from playlist import project_playlist
@@ -173,7 +174,7 @@ class Studio(QMainWindow):
         outer.addWidget(self.timeline)
         self.timeline.hide()
         self.view_mode.currentIndexChanged.connect(self.switch_view)
-        root.addWidget(self.button("Dodaj pliki do playlisty",self.load_media))
+        actions(("Dodaj pliki",self.load_media),("Kadruj",self.edit_crop))
         self.queue.setFixedHeight(185)
         root.addWidget(self.queue)
         root.addWidget(self.loop)
@@ -412,6 +413,8 @@ class Studio(QMainWindow):
         if not preview_only:
             self.target_screen()
             if not self.out.isVisible(): self.open_output()
+        if self.mode=="media" and 0<=self.clip_index<len(self.clip_styles):
+            frame=self.framed(frame,self.clip_index)
         h,w=frame.shape[:2]
         self.matrix=output_matrix(self.H,self.cal_quad,(w,h))
         light=overlay_cache=None
@@ -462,19 +465,7 @@ class Studio(QMainWindow):
     def edit_text(self):
         row=self.queue.currentRow()
         if not 0<=row<len(self.playlist): raise ValueError("Zaznacz pozycję playlisty.")
-        frame=self.frame if self.clip_index==row else None
-        if frame is None:
-            path=self.playlist[row]
-            if is_photo(path):
-                frame=cv.imread(path)
-            else:
-                cap=cv.VideoCapture(path)
-                try:
-                    n=source_frame(self.clip_styles[row],int(cap.get(cv.CAP_PROP_FRAME_COUNT)))
-                    if n: cap.set(cv.CAP_PROP_POS_FRAMES,n)
-                    ok,frame=cap.read()
-                    if not ok: frame=None
-                finally: cap.release()
+        frame=self.framed(self.raw_preview(row),row)
         corners=project(self.cal_quad,self.H) if self.H is not None else None
         d=TextDialog(self.clip_styles[row]["texts"],frame,self,self.size,corners,self.clip_styles[row]["light"],self.playlist,self.clip_styles,row)
         d.restore_guides(self.guide_settings)
@@ -576,6 +567,7 @@ class Studio(QMainWindow):
             style=self.clip_styles[i] if i<len(self.clip_styles) else default_style()
             flags=(" [LIGHT]" if style["light"]["enabled"] else "")+(" [TEXT]" if style["texts"] else "")
             if self.is_still(i): flags=f"  [{self.photo_duration(i)} s]"+flags
+            if style.get("crop"): flags=" [KADR]"+flags
             if style.get("freeze") is not None: flags=f" [STOP #{style['freeze']+1}]"+flags
             elif style.get("reverse"): flags=" [WSTECZ]"+flags
             if i>=self.queue.count(): self.queue.addItem("")
@@ -610,17 +602,87 @@ class Studio(QMainWindow):
             style=self.clip_styles[index]
             self.read_at(source_frame(style,self.frame_count()))
             if style.get("freeze") is not None: self.release()
-            self.asset.set_frame(self.frame)
+        self.asset.set_frame(self.framed(self.frame,index))
         self.refresh_queue(index)
+
+    def target_ratio(self):
+        if self.rectified is not None:
+            h,w=self.rectified.shape[:2]
+            return w/h
+        if len(self.ref_view.points)==4:
+            try:
+                w,h=rectified_size(self.ref_view.points)
+                return w/h
+            except ValueError: pass
+        return None
+
+    def framed(self,frame,row):
+        if not 0<=row<len(self.clip_styles): return frame
+        return cropped(frame,self.clip_styles[row],self.target_ratio())
+
+    def raw_preview(self,row):
+        if row==self.clip_index and self.frame is not None: return self.frame
+        return self.open_sample(self.playlist[row],self.clip_styles[row])
+
+    def open_sample(self,path,style):
+        if is_photo(path): return read_image(path)
+        cap=cv.VideoCapture(path)
+        try:
+            count=cap.get(cv.CAP_PROP_FRAME_COUNT)
+            n=source_frame(style,int(count) if np.isfinite(count) else 0)
+            if n: cap.set(cv.CAP_PROP_POS_FRAMES,n)
+            ok,frame=cap.read()
+            if not ok: raise ValueError(f"Nie można wczytać filmu: {Path(path).name}")
+            return frame
+        finally: cap.release()
+
+    def edit_crop(self):
+        row=self.queue.currentRow()
+        if not 0<=row<len(self.playlist):
+            return self.say("Wybierz film lub zdjęcie do kadrowania.")
+        frame=self.raw_preview(row)
+        style=self.clip_styles[row]
+        dialog=CropDialog(frame,self.playlist[row],self.target_ratio(),style.get("crop"),self)
+        if dialog.exec()!=dialog.DialogCode.Accepted: return
+        style["crop"]=dialog.settings()
+        self.asset.set_frame(self.framed(frame,row))
+        self.effects_changed(row)
+        if row==self.clip_index and self.mode=="media" and self.H is not None and not self.out.isVisible():
+            self.render(self.frame,preview_only=True)
+        self.say("Kadr zapisany dla wybranej pozycji.")
 
     def load_media(self):
         paths,_=QFileDialog.getOpenFileNames(self,"Dodaj animacje lub zdjęcia","",
             "Media (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff *.mp4 *.mov *.avi *.mkv *.webm *.gif)")
         if not paths: return
+        accepted=[]
+        styles=[]
+        batch=None
+        errors=[]
+        for i,path in enumerate(paths):
+            style=default_style()
+            try: sample=self.open_sample(path,style)
+            except (ValueError,cv.error,OSError) as exc:
+                errors.append(str(exc))
+                continue
+            if batch is None:
+                dialog=CropDialog(sample,path,self.target_ratio(),None,self,
+                                  f"{i+1}/{len(paths)}",i+1<len(paths))
+                if dialog.exec()!=dialog.DialogCode.Accepted: continue
+                style["crop"]=dialog.settings()
+                if dialog.batch.isChecked():
+                    batch=normalize_crop({"ratio":style["crop"]["ratio"]})
+            else:
+                style["crop"]=dict(batch)
+            accepted.append(path)
+            styles.append(style)
+        if errors: QMessageBox.warning(self,"Pominięte pliki","\n".join(errors))
+        if not accepted: return
         was_empty=not self.playlist
-        self.playlist.extend(paths)
-        self.clip_styles.extend(default_style() for _ in paths)
-        self.refresh_queue(len(self.playlist)-len(paths))
+        start=len(self.playlist)
+        self.playlist.extend(accepted)
+        self.clip_styles.extend(styles)
+        self.refresh_queue(start)
         if was_empty:
             self.black(); self.select_clip(0); self.tabs.setCurrentWidget(self.asset)
         self.say(f"Playlista: {len(self.playlist)} plików. Kolejność można zmieniać strzałkami.")
