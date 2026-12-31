@@ -1,14 +1,15 @@
 """3D Mapping Studio - local desktop controller and projector output."""
-import sys, json, time, traceback
+import sys, json, time, traceback, base64
 from pathlib import Path
 import cv2 as cv
 import numpy as np
-from PySide6.QtCore import Qt, QRectF, QTimer, Signal
+from PySide6.QtCore import Qt, QRectF, QTimer, Signal, QByteArray
 from PySide6.QtGui import QImage, QPainter, QColor, QPen, QPolygonF
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
     QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox,QListWidget)
 from playlist import next_index, project_playlist
+from session import SessionStore, session_path, profile_key, KeepAwake
 from mapping import pattern,quad,rectangle,estimate,rectified_size,rectify,output_matrix,warp,overlay,project,detect
 
 def read_image(path):
@@ -90,7 +91,7 @@ def screen_label(screen):
 class Studio(QMainWindow):
     def __init__(self,assigned_screen=None):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | 0.3.1")
+        self.setWindowTitle("3D Mapping Studio | 0.4")
         self.assigned_screen=assigned_screen
         self.assigned_key=screen_key(assigned_screen) if assigned_screen is not None else None
         self.connected=True
@@ -476,6 +477,71 @@ class Studio(QMainWindow):
             traceback.print_exc()
             self.black(); self.say(f"Playlista zatrzymana: {e}")
 
+    def snapshot(self):
+        return dict(version=1,screen_key=self.assigned_key or screen_key(self.target_screen()),
+            screen=self.screen.currentText(),resolution=list(self.resolution()),
+            grid=[self.cols.value(),self.rows.value()],same_camera=self.same.isChecked(),
+            ref=self.ref_path,cal=self.cal_path,ref_points=self.ref_view.points,
+            cal_points=self.cal_view.points,solution_quad=None if self.cal_quad is None else self.cal_quad.tolist(),
+            homography=None if self.H is None else self.H.tolist(),
+            rectified_size=None if self.rectified is None else [self.rectified.shape[1],self.rectified.shape[0]],
+            playlist=list(self.playlist),media=self.media_path,clip_index=self.clip_index,
+            selected_row=self.queue.currentRow(),loop=self.loop.isChecked(),
+            still_seconds=self.still_seconds.value(),tab=self.tabs.currentIndex())
+
+    def restore_snapshot(self,d):
+        # Restore preferences even when media is missing. Never illuminate the screen on launch.
+        if d.get("screen_key")!=self.assigned_key:
+            raise ValueError("Niezgodny ekran. Nie można automatycznie przywrócić kalibracji.")
+        self.clear_playlist()
+        self.w.setValue(d["resolution"][0]); self.h.setValue(d["resolution"][1])
+        self.cols.setValue(d["grid"][0]); self.rows.setValue(d["grid"][1])
+        self.same.setChecked(d.get("same_camera",True))
+        self.loop.setChecked(d.get("loop",True))
+        self.still_seconds.setValue(d.get("still_seconds",5))
+        self.size=self.resolution()
+        self.ref_path=d.get("ref"); self.cal_path=d.get("cal")
+        self.ref=self.cal=None
+        warnings=[]
+        for path,attr,view in [(self.ref_path,"ref",self.ref_view),(self.cal_path,"cal",self.cal_view)]:
+            view.set_frame(None)
+            if path:
+                try:
+                    im=read_image(path); setattr(self,attr,im); view.set_frame(im)
+                except (ValueError,cv.error): warnings.append(f"Brak zdjęcia: {path}")
+        self.ref_view.points=d.get("ref_points",[]); self.ref_view.update()
+        self.cal_view.points=d.get("cal_points",[]); self.cal_view.update()
+        self.H=self.matrix=self.cal_quad=self.rectified=None
+        if d.get("homography") is not None:
+            try:
+                H=np.asarray(d["homography"],np.float64)
+                cq=quad(d["solution_quad"])
+                if H.shape!=(3,3) or not np.isfinite(H).all() or abs(np.linalg.det(H))<1e-12:
+                    raise ValueError("Nieprawidłowa macierz kalibracji.")
+                mapped=project(cq,H)
+                if not cv.isContourConvex(mapped.astype(np.float32)) or np.any(mapped < -2) or np.any(mapped[:,0]>self.size[0]+1) or np.any(mapped[:,1]>self.size[1]+1):
+                    raise ValueError("Kalibracja poza obszarem wyjścia.")
+                rq=quad(self.ref_view.points)
+                sz=tuple(d.get("rectified_size") or rectified_size(rq))
+                if len(sz)!=2 or not all(isinstance(n,int) and 2<=n<=4096 for n in sz):
+                    raise ValueError("Nieprawidłowy rozmiar referencji.")
+                rect=rectify(self.ref,rq,sz) if self.ref is not None else np.zeros((sz[1],sz[0],3),np.uint8)
+                self.H,self.cal_quad,self.rectified=H,cq,rect
+                self.asset.set_frame(rect if self.ref is not None else None)
+            except (ValueError,TypeError,KeyError,cv.error) as e:
+                warnings.append(f"Nie przywrócono kalibracji: {e}")
+        self.playlist=project_playlist(d)
+        self.refresh_queue(0)
+        if self.playlist:
+            i=d.get("clip_index",0)
+            i=i if isinstance(i,int) and 0<=i<len(self.playlist) else 0
+            try: self.select_clip(i)
+            except (ValueError,OSError,cv.error) as e: warnings.append(str(e))
+            self.refresh_queue(d.get("selected_row",i))
+        self.tabs.setCurrentIndex(max(0,min(self.tabs.count()-1,int(d.get("tab",0)))))
+        self.say("Przywrócono sesję. Sprawdź obrys przed projekcją." + (" | "+" | ".join(warnings) if warnings else ""))
+        return warnings
+
     def save_project(self):
         self.require()
         path=QFileDialog.getSaveFileName(self,"Zapisz projekt","mapping.json","JSON (*.json)")[0]
@@ -521,10 +587,17 @@ class MultiStudio(QMainWindow):
     """One independent Studio and one borderless output per physical display."""
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | Multi Output 0.3.1")
+        self.setWindowTitle("3D Mapping Studio | Multi Output 0.4")
         self.resize(1350,900)
         self.outputs=[]
         self.picker_screens=[]
+        self.store=SessionStore(session_path())
+        self.saved_profiles={}
+        self.last_saved=None
+        self.save_blocked=False
+        self.awake=KeepAwake()
+        self.restoring=True
+        self.session_warnings=[]
         root=QWidget(); self.setCentralWidget(root); layout=QVBoxLayout(root)
         controls=QHBoxLayout(); layout.addLayout(controls)
         self.picker=QComboBox()
@@ -535,16 +608,80 @@ class MultiStudio(QMainWindow):
                          ("Pauza wszystkich",self.pause_all),("Blackout ALL",self.black_all),
                          ("Zamknij wszystkie wyjścia",self.close_all)]:
             b=QPushButton(label); b.clicked.connect(fn); controls.addWidget(b)
+        self.keep_awake=QCheckBox("Blokuj uśpienie i wygaszacz")
+        self.keep_awake.setChecked(True); layout.addWidget(self.keep_awake)
+        self.power_status=QLabel(""); layout.addWidget(self.power_status)
+        self.keep_awake.toggled.connect(self.update_power)
         self.status=QLabel("Każda karta ma własną kalibrację, rozdzielczość i materiał.")
         self.status.setWordWrap(True); layout.addWidget(self.status)
         self.channels=QTabWidget(); layout.addWidget(self.channels,1)
         self.setStyleSheet("QMainWindow,QWidget{background:#191e25;color:#e8eef5;} QPushButton{padding:7px;background:#2b3541;border:1px solid #43505e;} QComboBox{padding:5px;background:#252e38;} QTabBar::tab{padding:9px;background:#29323d;} QTabBar::tab:selected{background:#40596b;}")
         app=QApplication.instance()
-        app.screenAdded.connect(self.refresh)
+        app.screenAdded.connect(self.screen_added)
         app.screenRemoved.connect(self.screen_removed)
+        app.aboutToQuit.connect(self.shutdown)
+        try:
+            state=self.store.load()
+            self.saved_profiles={profile_key(p["screen_key"]):p for p in state.get("outputs",[])}
+        except (ValueError,OSError,KeyError,TypeError) as e:
+            state={}; self.save_blocked=True
+            self.session_warnings.append(f"Nie można odczytać sesji; automatyczny zapis zablokowany: {e}")
+        self.keep_awake.setChecked(bool(state.get("keep_awake",True)))
         for screen in QApplication.screens():
-            if screen!=QApplication.primaryScreen(): self.add_output(screen)
+            key=profile_key(screen_key(screen))
+            if key in self.saved_profiles or screen!=QApplication.primaryScreen():
+                self.add_output(screen)
+        selected=state.get("selected_screen")
+        for i,o in enumerate(self.outputs):
+            if o.assigned_key==selected: self.channels.setCurrentIndex(i); break
+        if state.get("window_geometry"):
+            try: self.restoreGeometry(QByteArray(base64.b64decode(state["window_geometry"])))
+            except (ValueError,TypeError): pass
         self.refresh()
+        self.restoring=False
+        self.update_power()
+        self.autosave=QTimer(self); self.autosave.timeout.connect(self.persist_session); self.autosave.start(2000)
+        self.power_timer=QTimer(self); self.power_timer.timeout.connect(self.update_power); self.power_timer.start(10000)
+        if self.session_warnings: self.status.setText(" | ".join(self.session_warnings))
+        self.persist_session()
+
+    def update_power(self,*args):
+        if self.keep_awake.isChecked():
+            self.power_status.setText(self.awake.ensure())
+        else:
+            self.awake.stop()
+            self.power_status.setText("Ochrona przed uśpieniem wyłączona.")
+
+    def persist_session(self):
+        if self.restoring or self.save_blocked: return
+        try:
+            for o in self.outputs:
+                if o.connected:
+                    snap=o.snapshot(); self.saved_profiles[profile_key(snap["screen_key"])]=snap
+            current=self.channels.currentWidget()
+            state=dict(version=1,outputs=list(self.saved_profiles.values()),
+                       keep_awake=self.keep_awake.isChecked(),
+                       selected_screen=current.assigned_key if isinstance(current,Studio) else None,
+                       window_geometry=base64.b64encode(bytes(self.saveGeometry())).decode("ascii"))
+            encoded=json.dumps(state,ensure_ascii=False,sort_keys=True)
+            if encoded!=self.last_saved:
+                self.store.save(state)
+                self.last_saved=encoded
+        except (ValueError,OSError,TypeError,RuntimeError) as e:
+            self.status.setText(f"Błąd automatycznego zapisu sesji: {e}")
+
+    def screen_added(self,screen):
+        key=profile_key(screen_key(screen))
+        if key in self.saved_profiles:
+            self.add_output(screen)
+        self.refresh()
+
+    def shutdown(self):
+        self.persist_session()
+        if hasattr(self,"autosave"): self.autosave.stop()
+        if hasattr(self,"power_timer"): self.power_timer.stop()
+        self.awake.stop()
+        self.restoring=True
 
     def refresh(self,*args):
         self.picker.clear()
@@ -575,24 +712,37 @@ class MultiStudio(QMainWindow):
         self.channels.setCurrentIndex(index)
         screen.geometryChanged.connect(studio.geometry_changed)
         screen.logicalDotsPerInchChanged.connect(studio.geometry_changed)
+        key=profile_key(studio.assigned_key)
+        if key in self.saved_profiles:
+            try:
+                warnings=studio.restore_snapshot(self.saved_profiles[key])
+                if warnings: self.session_warnings.extend(warnings)
+            except (ValueError,OSError,KeyError,TypeError,cv.error) as e:
+                self.session_warnings.append(f"Nie przywrócono {screen_label(screen)}: {e}")
+                studio.say(self.session_warnings[-1])
 
     def remove_current(self):
         o=self.channels.currentWidget()
         if not isinstance(o,Studio): return
         if QMessageBox.question(self,"Usuń wyjście","Niezapisana kalibracja tej karty zostanie utracona. Usunąć?")!=QMessageBox.StandardButton.Yes: return
+        self.saved_profiles.pop(profile_key(o.assigned_key),None)
         o.close_output(); o.release()
         self.channels.removeTab(self.channels.indexOf(o)); self.outputs.remove(o)
         o.out.close(); o.out.deleteLater(); o.deleteLater()
         self.refresh()
+        self.persist_session()
 
     def screen_removed(self,screen):
         for o in self.outputs:
             if o.connected and o.assigned_screen==screen:
+                snap=o.snapshot()
+                self.saved_profiles[profile_key(snap["screen_key"])]=snap
                 o.disconnect_output()
                 i=self.channels.indexOf(o)
                 self.channels.setTabText(i,self.channels.tabText(i)+" [ODŁĄCZONY]")
         self.refresh()
         self.status.setText("Odłączone wyjścia wyłączono. Pozostałe kanały zachowują ustawienia.")
+        self.persist_session()
 
     def isolate_pattern(self,active):
         # Never illuminate the calibration target with another active pattern.
@@ -631,6 +781,7 @@ class MultiStudio(QMainWindow):
         self.status.setText(f"Uruchomiono {len(ready)} wyjść ze wspólnym zegarem. Pominięto {len(self.active())-len(ready)} niegotowych.")
 
     def closeEvent(self,event):
+        self.shutdown()
         for o in self.outputs:
             o.release(); o.out.close()
         event.accept()
