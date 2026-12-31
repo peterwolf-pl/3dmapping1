@@ -27,15 +27,20 @@ class PlacementTest(unittest.TestCase):
             QTest.mousePress(v,Qt.LeftButton,pos=a)
             QTest.mouseMove(v,b)
             QTest.mouseRelease(v,Qt.LeftButton,pos=b)
-        drag(QPoint(130,90),QPoint(66,126))
+        def at(x,y):
+            return QPoint(round(x*v.width()),round(y*v.height()))
+        drag(at(.2,.25),at(.1,.35))
         t=d.result_settings()[0]
-        self.assertEqual((t["x"],t["y"]),(0,20))
-        drag(QPoint(256,180),QPoint(320,180))
+        self.assertAlmostEqual(t["x"],0,delta=100/v.width())
+        self.assertAlmostEqual(t["y"],20,delta=100/v.height())
+        drag(at(.4,.5),at(.5,.5))
         self.assertEqual(d.layers[0]["width"],50)
-        drag(QPoint(160,81),QPoint(205,126))
+        r,_,handle=v.geometry_for_layer()
+        drag(handle.toPoint(),(r.center().toPoint()+QPoint(60,0)))
         saved=json.loads(json.dumps([{"texts":d.result_settings()}]))
         layer=normalize_styles(saved,1)[0]["texts"][0]
-        self.assertEqual((layer["rotation"],layer["space"]),(90,"projector"))
+        self.assertEqual(layer["space"],"projector")
+        self.assertAlmostEqual(layer["rotation"],90,delta=1)
         d.close()
 
     def test_projector_only(self):
@@ -115,3 +120,25 @@ class PlacementTest(unittest.TestCase):
             self.assertFalse(out[60,115].any())
             self.assertTrue(out[140,115].any())
             self.assertTrue(out[65,220].any())
+
+    def test_sidebar_preserves_preview(self):
+        from app import Studio
+        from effects_ui import LightDialog
+        from clip_effects import default_style
+        for d in (Studio(),TextDialog([{}],None),LightDialog(["a"],[default_style()],0,(1920,1080),None)):
+            d.resize(1280,600)
+            d.show()
+            self.app.processEvents()
+            panels=d.panels
+            preview=d.tabs if hasattr(d,"tabs") else d.preview
+            before=preview.geometry()
+            self.assertGreater(before.width(),800)
+            bar=panels.scroll.verticalScrollBar()
+            self.assertGreater(bar.maximum(),0)
+            bar.setValue(bar.maximum())
+            self.app.processEvents()
+            self.assertEqual(before,preview.geometry())
+            panels.setSizes([700,550])
+            self.app.processEvents()
+            self.assertLess(preview.width(),before.width())
+            d.close()

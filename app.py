@@ -8,6 +8,7 @@ from PySide6.QtGui import QImage, QPainter, QColor, QPen, QPolygonF
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
     QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox,QListWidget)
+from panels import Panels
 from playlist import project_playlist
 from PySide6.QtCore import QSignalBlocker
 from clip_effects import default_style, normalize_styles, build_light
@@ -135,7 +136,7 @@ class Studio(QMainWindow):
         self.rows=QSpinBox(); self.rows.setRange(3,8); self.rows.setValue(5)
         for control in (self.w,self.h,self.cols,self.rows): control.valueChanged.connect(self.invalidate_pattern)
         self.screen.currentIndexChanged.connect(self.change_screen)
-        self.same=QCheckBox("Ten sam nieruchomy aparat, identyczny kadr i rozdzielczość")
+        self.same=QCheckBox("Ten sam aparat, kadr i rozdzielczość")
         self.same.setChecked(True); self.same.toggled.connect(self.invalidate)
         self.loop=QCheckBox("Zapętl całą playlistę"); self.loop.setChecked(True)
         self.still_seconds=QSpinBox(); self.still_seconds.setRange(1,3600); self.still_seconds.setValue(5)
@@ -149,36 +150,37 @@ class Studio(QMainWindow):
         self.tabs.addTab(self.cal_view,"2 / Kalibracja")
         self.tabs.addTab(self.asset,"3 / Materiał")
         self.tabs.addTab(self.preview,"4 / Wyjście projektora")
-        panel=QWidget(); self.setCentralWidget(panel); root=QVBoxLayout(panel)
-        root.addWidget(QLabel("3D MAPPING STUDIO  /  PHOTO CALIBRATION"))
-        grid=QGridLayout(); root.addLayout(grid)
-        for i,(name,widget) in enumerate([("Ekran",self.screen),("Szerokość",self.w),("Wysokość",self.h),("Kolumny",self.cols),("Rzędy",self.rows)]):
-            grid.addWidget(QLabel(name),0,i); grid.addWidget(widget,1,i)
-        bar=QHBoxLayout(); root.addLayout(bar)
-        for title,fn in [("Otwórz projektor",self.open_output),("Wyświetl markery",self.show_pattern),("Blackout",self.black),("Zamknij projektor",self.close_output),("Identyfikuj",self.identify)]:
-            bar.addWidget(self.button(title,fn))
-        bar=QHBoxLayout(); root.addLayout(bar)
-        for title,fn in [("Wczytaj zdjęcie drzwi",self.load_ref),("Wczytaj zdjęcie kalibracji",self.load_cal),("Reset punktów",self.reset_points),("Użyj całego kadru",self.full_frame),("Oblicz kalibrację",self.calibrate),("Test obrysu",self.test_outline)]:
-            bar.addWidget(self.button(title,fn))
-        root.addWidget(self.same)
-        root.addWidget(QLabel("Zaznacz 4 narożniki: lewy górny, prawy górny, prawy dolny, lewy dolny. Prawy klik cofa."))
-        root.addWidget(self.tabs,1)
-        bar=QHBoxLayout(); root.addLayout(bar)
-        for title,fn in [("Eksport PNG referencji",self.export_ref),("Dodaj pliki do playlisty",self.load_media),("Pokaż zdjęcie",self.show_ref),("Odtwórz",self.play),("Pauza",self.pause)]:
-            bar.addWidget(self.button(title,fn))
-        bar.addWidget(self.loop)
+        panel=QWidget()
+        self.setCentralWidget(panel)
+        outer=QVBoxLayout(panel)
+        outer.setContentsMargins(0,0,0,0)
+        self.panels=Panels(self.tabs)
+        outer.addWidget(self.panels,1)
+        root=self.panels.controls
+        def actions(*pairs):
+            grid=QGridLayout()
+            root.addLayout(grid)
+            for i,(label,fn) in enumerate(pairs):
+                grid.addWidget(self.button(label,fn),i//2,i%2)
+        self.panels.heading("Playlista")
+        root.addWidget(self.button("Dodaj pliki do playlisty",self.load_media))
+        self.queue.setFixedHeight(185)
         root.addWidget(self.queue)
-        bar=QHBoxLayout(); root.addLayout(bar)
-        for title,fn in [("Odtwórz zaznaczony",self.play_selected),("Od początku",self.restart),
-                         ("Poprzedni",lambda: self.step(-1)),("Następny",lambda: self.step(1)),
-                         ("↑",lambda: self.move_selected(-1)),("↓",lambda: self.move_selected(1)),
-                         ("Usuń zaznaczony",self.remove_selected),("Wyczyść listę",self.clear_playlist)]:
-            bar.addWidget(self.button(title,fn))
-        bar.addWidget(QLabel("Domyślnie (s)")); bar.addWidget(self.still_seconds)
-        bar=QHBoxLayout(); root.addLayout(bar)
-        bar.addWidget(self.button("Oświetlenie peryferii...",self.edit_light))
-        bar.addWidget(self.button("Warstwy tekstowe...",self.edit_text))
-        bar.addWidget(QLabel("Czas wybranego zdjęcia"))
+        root.addWidget(self.loop)
+        actions(("Odtwórz",self.play),("Pauza",self.pause),
+                ("Od zaznaczenia",self.play_selected),("Od początku",self.restart),
+                ("Poprzedni",lambda:self.step(-1)),("Następny",lambda:self.step(1)),
+                ("↑ Przenieś",lambda:self.move_selected(-1)),("↓ Przenieś",lambda:self.move_selected(1)),
+                ("Usuń pozycję",self.remove_selected),("Wyczyść listę",self.clear_playlist))
+        self.panels.heading("Efekty i czas zdjęć")
+        actions(("Oświetlenie",self.edit_light),("Warstwy tekstowe",self.edit_text))
+        bar=QHBoxLayout()
+        root.addLayout(bar)
+        bar.addWidget(QLabel("Domyślnie (s)"))
+        bar.addWidget(self.still_seconds)
+        bar=QHBoxLayout()
+        root.addLayout(bar)
+        bar.addWidget(QLabel("Wybrane zdjęcie"))
         self.photo_time=QSpinBox()
         self.photo_time.setRange(0,3600)
         self.photo_time.setSpecialValueText("Domyślny")
@@ -191,10 +193,27 @@ class Studio(QMainWindow):
         self.queue.currentRowChanged.connect(self.sync_photo_time)
         self.still_seconds.valueChanged.connect(lambda _: self.refresh_queue())
         self.sync_photo_time()
-        bar.addStretch()
-        bar=QHBoxLayout(); root.addLayout(bar)
-        bar.addWidget(self.button("Zapisz projekt JSON",self.save_project)); bar.addWidget(self.button("Otwórz projekt JSON",self.load_project))
-        root.addWidget(self.status)
+        self.panels.heading("Projektor")
+        root.addWidget(self.screen)
+        grid=QGridLayout()
+        root.addLayout(grid)
+        for i,(name,field) in enumerate([("Szerokość",self.w),("Wysokość",self.h),("Kolumny",self.cols),("Rzędy",self.rows)]):
+            grid.addWidget(QLabel(name),i//2*2,i%2)
+            grid.addWidget(field,i//2*2+1,i%2)
+        actions(("Otwórz projektor",self.open_output),("Zamknij projektor",self.close_output),
+                ("Identyfikuj",self.identify),("Blackout",self.black))
+        self.panels.heading("Kalibracja")
+        root.addWidget(self.same)
+        self.panels.hint("Zaznacz narożniki od lewego górnego zgodnie z ruchem wskazówek zegara. Prawy klik cofa.")
+        actions(("Wczytaj referencję",self.load_ref),("Pokaż markery",self.show_pattern),
+                ("Zdjęcie kalibracji",self.load_cal),("Reset punktów",self.reset_points),
+                ("Użyj całego kadru",self.full_frame),("Oblicz kalibrację",self.calibrate),
+                ("Test obrysu",self.test_outline),("Pokaż zdjęcie",self.show_ref))
+        root.addWidget(self.button("Eksport PNG referencji",self.export_ref))
+        self.panels.heading("Projekt")
+        actions(("Zapisz JSON",self.save_project),("Otwórz JSON",self.load_project))
+        root.addStretch()
+        outer.addWidget(self.status)
         self.setStyleSheet("QWidget{background:#191e25;color:#e8eef5;font-size:13px;} QPushButton{background:#2b3541;border:1px solid #43505e;padding:8px;border-radius:4px;} QPushButton:hover{background:#3c5264;} QComboBox,QSpinBox{background:#252e38;padding:5px;} QTabBar::tab{padding:10px;background:#252e38;} QTabBar::tab:selected{background:#3b4e5e;}")
 
     def button(self,title,fn):
@@ -644,7 +663,7 @@ class Studio(QMainWindow):
             self.black(); self.say(f"Playlista zatrzymana: {e}")
 
     def snapshot(self):
-        return dict(version=1,screen_key=self.assigned_key or screen_key(self.target_screen()),
+        return dict(version=1,panel_sizes=self.panels.sizes(),screen_key=self.assigned_key or screen_key(self.target_screen()),
             screen=self.screen.currentText(),resolution=list(self.resolution()),
             grid=[self.cols.value(),self.rows.value()],same_camera=self.same.isChecked(),
             ref=self.ref_path,cal=self.cal_path,ref_points=self.ref_view.points,
@@ -659,6 +678,9 @@ class Studio(QMainWindow):
         # Restore preferences even when media is missing. Never illuminate the screen on launch.
         if d.get("screen_key")!=self.assigned_key:
             raise ValueError("Niezgodny ekran. Nie można automatycznie przywrócić kalibracji.")
+        sizes=d.get("panel_sizes")
+        if isinstance(sizes,list) and len(sizes)==2 and all(type(n) is int and 0<n<100000 for n in sizes):
+            self.panels.setSizes(sizes)
         self.clear_playlist()
         self.w.setValue(d["resolution"][0]); self.h.setValue(d["resolution"][1])
         self.cols.setValue(d["grid"][0]); self.rows.setValue(d["grid"][1])
@@ -770,16 +792,18 @@ class MultiStudio(QMainWindow):
         root=QWidget(); self.setCentralWidget(root); layout=QVBoxLayout(root)
         controls=QHBoxLayout(); layout.addLayout(controls)
         self.picker=QComboBox()
+        self.picker.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         controls.addWidget(QLabel("Ekran / projektor")); controls.addWidget(self.picker,1)
         self.add_button=QPushButton("Dodaj wyjście")
         self.add_button.clicked.connect(self.add_selected); controls.addWidget(self.add_button)
-        for label,fn in [("Usuń kartę",self.remove_current),("Odtwórz wszystkie od początku",self.play_all),
+        for label,fn in [("Usuń kartę",self.remove_current),("Start wszystkich",self.play_all),
                          ("Pauza wszystkich",self.pause_all),("Blackout ALL",self.black_all),
-                         ("Zamknij wszystkie wyjścia",self.close_all)]:
+                         ("Zamknij wyjścia",self.close_all)]:
             b=QPushButton(label); b.clicked.connect(fn); controls.addWidget(b)
         self.keep_awake=QCheckBox("Blokuj uśpienie i wygaszacz")
-        self.keep_awake.setChecked(True); layout.addWidget(self.keep_awake)
-        self.power_status=QLabel(""); layout.addWidget(self.power_status)
+        power=QHBoxLayout(); layout.addLayout(power)
+        self.keep_awake.setChecked(True); power.addWidget(self.keep_awake)
+        self.power_status=QLabel(""); self.power_status.setWordWrap(True); power.addWidget(self.power_status,1)
         self.keep_awake.toggled.connect(self.update_power)
         self.status=QLabel("Każda karta ma własną kalibrację, rozdzielczość i materiał.")
         self.status.setWordWrap(True); layout.addWidget(self.status)

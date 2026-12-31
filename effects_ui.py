@@ -1,4 +1,5 @@
 """Qt editors and cached source-space text rasterization."""
+from panels import setup_dialog
 import math
 from uuid import uuid4
 from copy import deepcopy
@@ -59,16 +60,13 @@ class LightDialog(QDialog):
     def __init__(self,playlist,styles,row,size,corners,parent=None):
         super().__init__(parent)
         self.setWindowTitle("Oświetlenie peryferii")
-        self.resize(800,710)
+        outer,root=setup_dialog(self)
         self.original_size=size
-        self.size_px=scaled_size(size)
-        w,h=self.size_px
-        self.corners=(np.asarray(corners,np.float32)*[w/size[0],h/size[1]] if corners is not None
-                      else np.float32([[w*.32,h*.12],[w*.68,h*.12],[w*.68,h*.88],[w*.32,h*.88]]))
+        self.original_corners=corners
         e=normalize_light(styles[row]["light"])
-        root=QVBoxLayout(self)
-        root.addWidget(QLabel("Światło tylko poza maską filmu. Podgląd pokazuje geometrię, nie odbicie od fizycznej powierzchni."))
-        self.preview=QLabel(); self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter); root.addWidget(self.preview)
+        self.preview=QLabel(self.panels.stage)
+        self.panels.heading("Oświetlenie peryferii")
+        self.panels.hint("Podgląd pokazuje kształt maski i światło poza nią.")
         form=QFormLayout(); root.addLayout(form)
         self.enabled=QCheckBox("Włącz oświetlenie"); self.enabled.setChecked(e["enabled"]); form.addRow(self.enabled)
         self.preset=QComboBox()
@@ -88,8 +86,8 @@ class LightDialog(QDialog):
                                      ("guard","Margines ochronny",0,100," px")):
             b=spin(lo,hi,e[k],suffix); self.controls[k]=b; form.addRow(label,b)
             b.valueChanged.connect(self.update_preview)
-        root.addWidget(QLabel("Zastosuj ustawienie do zaznaczonych pozycji (możesz wybrać kilka):"))
-        self.targets=QListWidget(); self.targets.setMaximumHeight(125)
+        self.panels.heading("Zastosuj do plików")
+        self.targets=QListWidget(); self.targets.setFixedHeight(180)
         for i,path in enumerate(playlist):
             item=QListWidgetItem(f"{i+1:02d}  {Path(path).name}")
             item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
@@ -99,7 +97,8 @@ class LightDialog(QDialog):
         buttons=QHBoxLayout(); root.addLayout(buttons)
         for title,check in (("Zaznacz wszystkie",True),("Odznacz wszystkie",False)):
             b=QPushButton(title); b.clicked.connect(lambda checked=False,c=check:self.check_all(c)); buttons.addWidget(b)
-        dialog_buttons(self,root)
+        dialog_buttons(self,outer)
+        self.panels.stage.resized.connect(self.update_preview)
         self.enabled.toggled.connect(self.update_preview); self.mode.currentIndexChanged.connect(self.update_preview)
         self.preset.currentIndexChanged.connect(self.use_preset)
         self.update_preview()
@@ -120,12 +119,16 @@ class LightDialog(QDialog):
             if k in values: b.setValue(values[k])
         self.update_preview()
     def update_preview(self,*args):
+        self.size_px=self.panels.stage.fit(self.original_size)
+        w,h=self.size_px
+        self.corners=(np.asarray(self.original_corners)*np.divide(self.size_px,self.original_size)
+                      if self.original_corners is not None else np.float32([[w*.32,h*.12],[w*.68,h*.12],[w*.68,h*.88],[w*.32,h*.88]]))
         e=self.effect()
         e["guard"]=round(e["guard"]*self.size_px[0]/self.original_size[0])
         im=build_light(self.size_px,self.corners,e)
         cv.fillConvexPoly(im,np.rint(self.corners).astype(np.int32),(44,48,54))
         cv.polylines(im,[np.rint(self.corners).astype(np.int32)],True,(190,190,190),1)
-        self.preview.setPixmap(pixmap(im))
+        self.panels.stage.display(self.preview,pixmap(im))
     def result_settings(self):
         return self.effect(),[i for i in range(self.targets.count()) if self.targets.item(i).checkState()==Qt.CheckState.Checked]
     def accept(self):
@@ -356,24 +359,13 @@ class TextDialog(QDialog):
                 if any(other.get("link")==link for other in style["texts"])}
         if frame is None: frame=np.full((720,1280,3),38,np.uint8)
         h,w=frame.shape[:2]
-        self.preview_frame=cv.resize(frame,scaled_size((w,h),680,370),interpolation=cv.INTER_AREA)
-        ow,oh=scaled_size(output,680,370)
-        self.raster=(ow,oh)
-        self.target=None
-        self.light=None
-        if corners is not None:
-            self.target=np.float32(corners)*np.float32([ow/output[0],oh/output[1]])
-            if light and light.get("enabled"):
-                settings=dict(light,guard=round(light["guard"]*ow/output[0]))
-                self.light=build_light(self.raster,self.target,settings)
-        layout=QHBoxLayout(self)
-        root=QVBoxLayout()
-        layout.addLayout(root,1)
+        outer,root=setup_dialog(self)
+        self.inputs=(frame,output,corners,light)
+        self.resize_buffers()
         side=QVBoxLayout()
-        layout.addLayout(side)
         side.addWidget(QLabel("Wyświetl ten blok na plikach"))
         self.files=QListWidget()
-        self.files.setMinimumWidth(240)
+        self.files.setFixedHeight(160)
         side.addWidget(self.files,1)
         for i,path in enumerate(playlist or ["Bieżący materiał"]):
             item=QListWidgetItem(f"{i+1:02d}  {Path(path).name}")
@@ -414,7 +406,8 @@ class TextDialog(QDialog):
         side.addWidget(self.demo_button)
         self.finished.connect(lambda _: self.demo.stop())
         self.preview=Placement(self)
-        root.addWidget(self.preview,0,Qt.AlignmentFlag.AlignCenter)
+        self.preview.setParent(self.panels.stage)
+        self.panels.heading("Położenie i perspektywa")
         tools=QHBoxLayout()
         root.addLayout(tools)
         self.pin_mode=QCheckBox("Perspektywa • 4 narożniki")
@@ -423,18 +416,16 @@ class TextDialog(QDialog):
         reset=QPushButton("Wyzeruj deformację")
         reset.clicked.connect(self.reset_warp)
         tools.addWidget(reset)
-        root.addWidget(QLabel("Przeciągnij żółte narożniki lub wnętrze ramki. Prawy przycisk obraca blok."))
-        if corners is None: root.addWidget(QLabel("Brak kalibracji. Podgląd projektora ma czarne tło."))
-        self.list=QListWidget(); self.list.setMaximumHeight(90); root.addWidget(self.list)
+        self.panels.hint("Przeciągnij narożniki lub wnętrze ramki. Prawy przycisk obraca blok.")
+        if corners is None: self.panels.hint("Brak kalibracji. Podgląd projektora ma czarne tło.")
+        self.list=QListWidget(); self.list.setFixedHeight(95); root.addWidget(self.list)
         bar=QHBoxLayout(); root.addLayout(bar)
         for label,fn in [("Dodaj blok",self.add_layer),("Usuń blok",self.remove_layer),("↑",lambda:self.move(-1)),("↓",lambda:self.move(1))]:
             b=QPushButton(label); b.clicked.connect(lambda checked=False,f=fn:f()); bar.addWidget(b)
-        scroll=QScrollArea()
-        scroll.setWidgetResizable(True)
-        fields=QWidget()
-        self.editor=QFormLayout(fields)
-        scroll.setWidget(fields)
-        root.addWidget(scroll,1)
+        self.panels.heading("Tekst i wygląd")
+        self.editor=QFormLayout()
+        self.editor.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        root.addLayout(self.editor)
         self.space=QComboBox()
         self.space.addItem("Na materiale (mapping)","mapped")
         self.space.addItem("Cały ekran projektora","projector")
@@ -470,8 +461,24 @@ class TextDialog(QDialog):
         self.editor.addRow(line)
         self.text.textChanged.connect(self.changed); self.font.currentFontChanged.connect(self.changed)
         self.align.currentIndexChanged.connect(self.changed); self.list.currentRowChanged.connect(self.select)
-        dialog_buttons(self,root)
+        root.addLayout(side)
+        dialog_buttons(self,outer)
+        self.panels.stage.resized.connect(self.resize_buffers)
         self.refresh(0)
+
+    def resize_buffers(self):
+        frame,output,corners,light=self.inputs
+        h,w=frame.shape[:2]
+        self.preview_frame=cv.resize(frame,self.panels.stage.fit((w,h)))
+        self.raster=self.panels.stage.fit(output)
+        self.target=self.light=None
+        if corners is not None:
+            self.target=np.float32(corners)*np.float32(np.divide(self.raster,output))
+            if light and light.get("enabled"):
+                settings=dict(light,guard=round(light["guard"]*self.raster[0]/output[0]))
+                self.light=build_light(self.raster,self.target,settings)
+        if hasattr(self,"preview"): self.update_preview()
+
     def refresh(self,row):
         self.loading=True; self.list.clear()
         for i,t in enumerate(self.layers):
@@ -565,8 +572,7 @@ class TextDialog(QDialog):
                 image=cv.warpPerspective(image,matrix,self.raster)
                 if self.light is not None: image=cv.add(image,self.light)
             image=composite(image,"projector")
-        self.preview.setFixedSize(image.shape[1],image.shape[0])
-        self.preview.setPixmap(pixmap(image))
+        self.panels.stage.display(self.preview,pixmap(image))
     def assign(self,item):
         if self.loading or self.index<0: return
         selected=self.assignments[self.layers[self.index]["link"]]
