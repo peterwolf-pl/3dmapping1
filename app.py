@@ -1,5 +1,5 @@
 """3D Mapping Studio - local desktop controller and projector output."""
-import sys, json, time
+import sys, json, time, traceback
 from pathlib import Path
 import cv2 as cv
 import numpy as np
@@ -90,7 +90,7 @@ def screen_label(screen):
 class Studio(QMainWindow):
     def __init__(self,assigned_screen=None):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | 0.3")
+        self.setWindowTitle("3D Mapping Studio | 0.3.1")
         self.assigned_screen=assigned_screen
         self.assigned_key=screen_key(assigned_screen) if assigned_screen is not None else None
         self.connected=True
@@ -175,7 +175,8 @@ class Studio(QMainWindow):
         b=QPushButton(title); b.clicked.connect(lambda: self.safe(fn)); return b
     def safe(self,fn):
         try: fn()
-        except (ValueError,OSError,cv.error,KeyError,TypeError) as e:
+        except (ValueError,OSError,cv.error,KeyError,TypeError,RuntimeError) as e:
+            traceback.print_exc()
             self.black()
             self.status.setText(str(e)); QMessageBox.warning(self,"3D Mapping",str(e))
     def say(self,s): self.status.setText(s)
@@ -342,7 +343,7 @@ class Studio(QMainWindow):
         self.queue.clear()
         for i,path in enumerate(self.playlist):
             marker="▶ " if i==self.clip_index else "   "
-            self.queue.addItem(f"{marker}{i+1:02d}  {Path(path).name()}")
+            self.queue.addItem(f"{marker}{i+1:02d}  {Path(path).name}")
             self.queue.item(i).setToolTip(path)
         if self.playlist: self.queue.setCurrentRow(max(0,min(row,len(self.playlist)-1)))
 
@@ -355,7 +356,7 @@ class Studio(QMainWindow):
             cap=cv.VideoCapture(str(path))
             ok,frame=cap.read()
             if not ok or frame is None:
-                cap.release(); raise ValueError(f"Nie można odczytać: {Path(path).name()}. Użyj MP4 H.264.")
+                cap.release(); raise ValueError(f"Nie można odczytać: {Path(path).name}. Użyj MP4 H.264.")
             rate=cap.get(cv.CAP_PROP_FPS)
             fps=rate if np.isfinite(rate) and 1<=rate<=240 else 30.
         self.release()
@@ -432,7 +433,7 @@ class Studio(QMainWindow):
         now=time.monotonic() if epoch is None else epoch
         self.video_start=now-(self.frame_index/self.fps if self.cap is not None else self.still_elapsed)
         self.timer.start(max(5,round(500/self.fps)) if self.cap is not None else 50)
-        self.say(f"Odtwarzanie {self.clip_index+1}/{len(self.playlist)}: {Path(self.media_path).name()}")
+        self.say(f"Odtwarzanie {self.clip_index+1}/{len(self.playlist)}: {Path(self.media_path).name}")
 
     def pause(self):
         if self.timer.isActive() and self.mode=="media" and self.cap is None:
@@ -471,7 +472,8 @@ class Studio(QMainWindow):
                 self.frame_index+=1
             if frame is not None:
                 self.frame=frame; self.render(frame)
-        except (ValueError,OSError,cv.error,RuntimeError) as e:
+        except (ValueError,OSError,cv.error,RuntimeError,TypeError) as e:
+            traceback.print_exc()
             self.black(); self.say(f"Playlista zatrzymana: {e}")
 
     def save_project(self):
@@ -519,7 +521,7 @@ class MultiStudio(QMainWindow):
     """One independent Studio and one borderless output per physical display."""
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("3D Mapping Studio | Multi Output 0.3")
+        self.setWindowTitle("3D Mapping Studio | Multi Output 0.3.1")
         self.resize(1350,900)
         self.outputs=[]
         self.picker_screens=[]
@@ -622,7 +624,8 @@ class MultiStudio(QMainWindow):
             for o in ready: o.prepare_restart()
             epoch=time.monotonic()
             for o in ready: o.play(epoch)
-        except (ValueError,OSError,cv.error,RuntimeError) as e:
+        except (ValueError,OSError,cv.error,RuntimeError,TypeError) as e:
+            traceback.print_exc()
             self.black_all()
             self.status.setText(f"Nie uruchomiono pokazu: {e}"); return
         self.status.setText(f"Uruchomiono {len(ready)} wyjść ze wspólnym zegarem. Pominięto {len(self.active())-len(ready)} niegotowych.")
