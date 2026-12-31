@@ -104,3 +104,71 @@ class SequenceTest(unittest.TestCase):
         self.assertEqual(o.frame_index,5)
         self.assertEqual(o.clip_styles[0]["speed"],.5)
         self.assertAlmostEqual(o.clip_styles[0]["texts"][0]["span"][0],1/7)
+
+    def test_freeze_and_restore(self):
+        e,o=self.e,self.o
+        e.seek(0,1.5)
+        e.freeze()
+        self.assertEqual(len(o.playlist),4)
+        self.assertEqual(o.clip_styles[0]["end"],15)
+        self.assertEqual(o.clip_styles[2]["first"],15)
+        self.assertTrue(o.is_still(1))
+        self.assertIsNone(o.cap)
+        o.photo_time.setValue(7)
+        o.restore_snapshot(o.snapshot())
+        self.assertEqual(o.clip_index,1)
+        self.assertEqual(o.photo_duration(1),7)
+        self.assertAlmostEqual(o.frame.mean(),75,delta=2)
+        e.seek(2,0)
+        self.assertEqual(o.frame_index,15)
+
+    def test_reverse_trim_duplicate_and_pause(self):
+        e,o=self.e,self.o
+        e.edit(0,-1,-1,1,0)
+        e.edit(0,-1,1,-1,0)
+        e.speed.setValue(2)
+        e.duplicate()
+        e.reverse()
+        self.assertEqual(o.frame_index,29)
+        self.assertFalse(o.clip_styles[0]["reverse"])
+        self.assertNotEqual(o.clip_styles[1]["texts"][0]["link"],o.clip_styles[0]["texts"][0].get("link"))
+        o.H=np.eye(3)
+        o.render=Mock()
+        with patch("app.time.monotonic") as clock:
+            clock.return_value=0.
+            o.play()
+            clock.return_value=.25
+            o.tick()
+            self.assertEqual(o.frame_index,24)
+            self.assertAlmostEqual(o.frame.mean(),120,delta=2)
+            o.pause()
+            clock.return_value=2.
+            o.play()
+            clock.return_value=2.25
+            o.tick()
+            self.assertEqual(o.frame_index,19)
+            clock.return_value=2.75
+            o.tick()
+            self.assertEqual(o.clip_index,2)
+
+    def test_reverse_freeze_cut(self):
+        e,o=self.e,self.o
+        e.reverse()
+        e.seek(0,1)
+        self.assertEqual(o.frame_index,29)
+        e.freeze()
+        self.assertEqual(o.clip_styles[0]["first"],30)
+        self.assertEqual(o.clip_styles[1]["freeze"],29)
+        self.assertEqual(o.clip_styles[2]["end"],30)
+        e.seek(2,0)
+        self.assertEqual(o.frame_index,29)
+        e.split()
+        self.assertEqual(len(o.playlist),4)
+
+    def test_freeze_first_frame(self):
+        e,o=self.e,self.o
+        e.seek(0,0)
+        e.freeze()
+        self.assertEqual(o.clip_styles[0]["freeze"],0)
+        self.assertTrue(o.is_still(0))
+        self.assertEqual(o.clip_styles[1]["first"],0)

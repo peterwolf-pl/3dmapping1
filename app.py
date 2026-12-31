@@ -9,7 +9,7 @@ from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
     QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox,QListWidget)
 from panels import Panels
-from timeline import Timeline,bounds
+from timeline import Timeline,bounds,source_frame
 from playlist import project_playlist
 from PySide6.QtCore import QSignalBlocker
 from clip_effects import default_style, normalize_styles, build_light
@@ -188,7 +188,7 @@ class Studio(QMainWindow):
         bar.addWidget(self.still_seconds)
         bar=QHBoxLayout()
         root.addLayout(bar)
-        bar.addWidget(QLabel("Wybrane zdjęcie"))
+        bar.addWidget(QLabel("Zdjęcie lub stopklatka"))
         self.photo_time=QSpinBox()
         self.photo_time.setRange(0,3600)
         self.photo_time.setSpecialValueText("Domyślny")
@@ -373,12 +373,27 @@ class Studio(QMainWindow):
     def elapsed_clip(self):
         if self.cap is None or self.clip_index<0: return self.still_elapsed
         style=self.clip_styles[self.clip_index]
-        first,_=bounds(style,self.frame_count())
-        return max(0,(self.frame_index-first)/(self.fps*style.get("speed",1)))
+        first=source_frame(style,self.frame_count())
+        return abs(self.frame_index-first)/(self.fps*style.get("speed",1))
 
     def frame_count(self):
         count=self.cap.get(cv.CAP_PROP_FRAME_COUNT)
         return int(count) if np.isfinite(count) and count>0 else 0
+
+    def read_reverse(self,index,first):
+        # Decode a bounded chunk forward, then consume frames backwards.
+        if index not in self.reverse_cache:
+            self.reverse_cache.clear()
+            length=min(48,max(1,(64*1024*1024)//self.frame.nbytes))
+            start=max(first,index-length+1)
+            if not self.cap.set(cv.CAP_PROP_POS_FRAMES,start):
+                raise ValueError("Nie można przewinąć filmu.")
+            for k in range(start,index+1):
+                ok,frame=self.cap.read()
+                if not ok: raise ValueError("Nie można odczytać klatki filmu.")
+                self.reverse_cache[k]=frame
+        self.frame=self.reverse_cache.pop(index)
+        self.frame_index=index
 
     def read_at(self,index):
         if index==self.frame_index: return
@@ -451,6 +466,8 @@ class Studio(QMainWindow):
             else:
                 cap=cv.VideoCapture(path)
                 try:
+                    n=source_frame(self.clip_styles[row],int(cap.get(cv.CAP_PROP_FRAME_COUNT)))
+                    if n: cap.set(cv.CAP_PROP_POS_FRAMES,n)
                     ok,frame=cap.read()
                     if not ok: frame=None
                 finally: cap.release()
@@ -478,6 +495,7 @@ class Studio(QMainWindow):
         path=QFileDialog.getSaveFileName(self,"Szablon animacji","reference.png","PNG (*.png)")[0]
         if path and not cv.imwrite(path,self.rectified): raise ValueError("Nie można zapisać obrazu.")
     def release(self):
+        self.reverse_cache={}
         self.timer.stop()
         if self.cap is not None: self.cap.release()
         self.cap=None
@@ -519,12 +537,15 @@ class Studio(QMainWindow):
         self.select_clip(index)
         self.play()
 
+    def is_still(self,row):
+        return is_photo(self.playlist[row]) or self.clip_styles[row].get("freeze") is not None
+
     def photo_duration(self,row):
         return self.clip_styles[row].get("photo_seconds") or self.still_seconds.value()
 
     def sync_photo_time(self,*args):
         row=self.queue.currentRow()
-        active=0<=row<len(self.playlist) and is_photo(self.playlist[row])
+        active=0<=row<len(self.playlist) and self.is_still(row)
         with QSignalBlocker(self.photo_time):
             self.photo_time.setEnabled(active)
             self.photo_time.setValue((self.clip_styles[row].get("photo_seconds") or 0) if active else 0)
@@ -532,7 +553,7 @@ class Studio(QMainWindow):
 
     def change_photo_time(self,value):
         row=self.queue.currentRow()
-        if 0<=row<len(self.playlist) and is_photo(self.playlist[row]):
+        if 0<=row<len(self.playlist) and self.is_still(row):
             self.clip_styles[row]["photo_seconds"]=value or None
             self.refresh_queue(row)
 
@@ -549,7 +570,9 @@ class Studio(QMainWindow):
             marker="▶ " if i==self.clip_index else "   "
             style=self.clip_styles[i] if i<len(self.clip_styles) else default_style()
             flags=(" [LIGHT]" if style["light"]["enabled"] else "")+(" [TEXT]" if style["texts"] else "")
-            if is_photo(path): flags=f"  [{self.photo_duration(i)} s]"+flags
+            if self.is_still(i): flags=f"  [{self.photo_duration(i)} s]"+flags
+            if style.get("freeze") is not None: flags=f" [STOP #{style['freeze']+1}]"+flags
+            elif style.get("reverse"): flags=" [WSTECZ]"+flags
             if i>=self.queue.count(): self.queue.addItem("")
             item=self.queue.item(i)
             item.setText(f"{marker}{i+1:02d}  {Path(path).name}{flags}")
@@ -579,7 +602,10 @@ class Studio(QMainWindow):
         if not 0<=index<len(self.playlist): raise ValueError("Brak animacji na playliście.")
         self.set_media(self.playlist[index]); self.clip_index=index
         if self.cap is not None:
-            self.read_at(bounds(self.clip_styles[index],self.frame_count())[0])
+            style=self.clip_styles[index]
+            self.read_at(source_frame(style,self.frame_count()))
+            if style.get("freeze") is not None: self.release()
+            self.asset.set_frame(self.frame)
         self.refresh_queue(index)
 
     def load_media(self):
@@ -684,7 +710,15 @@ class Studio(QMainWindow):
                 return
             style=self.clip_styles[self.clip_index]
             first,end=bounds(style,self.frame_count())
-            desired=first+int((time.monotonic()-self.video_start)*self.fps*style.get("speed",1))
+            offset=max(0,int((time.monotonic()-self.video_start)*self.fps*style.get("speed",1)))
+            if style.get("reverse"):
+                desired=end-1-offset
+                if desired<first: self.advance_clip()
+                elif desired<self.frame_index:
+                    self.read_reverse(desired,first)
+                    self.render(self.frame)
+                return
+            desired=first+offset
             if desired<=self.frame_index: return
             if end and desired>=end:
                 self.advance_clip()

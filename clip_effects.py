@@ -30,7 +30,7 @@ def default_text():
                 pins=unit_quad(),stretch_x=100,stretch_y=100,space="mapped",rotation=0,x=10,y=75,width=80,height=20,align="center",bold=False,italic=False,
                 background=False,bg_color="#000000",bg_opacity=50)
 
-def default_style(): return dict(first=0,end=0,speed=1.,photo_seconds=None,included=True,light=default_light(),texts=[])
+def default_style(): return dict(freeze=None,reverse=False,first=0,end=0,speed=1.,photo_seconds=None,included=True,light=default_light(),texts=[])
 
 def sanitize(raw,defaults,colors,numbers,booleans):
     d=dict(defaults)
@@ -84,7 +84,10 @@ def normalize_styles(raw,count):
         speed=v.get("speed",1.)
         if type(speed) not in (int,float) or not .1<=speed<=8: speed=1.
         trims={k:v[k] if type(v.get(k)) is int and 0<=v[k]<2**31 else 0 for k in ("first","end")}
-        result.append(dict(**trims,speed=speed,photo_seconds=seconds,included=v.get("included",True) is not False,light=normalize_light(v.get("light")),
+        freeze=v.get("freeze")
+        if type(freeze) is not int or not 0<=freeze<2**31: freeze=None
+        reverse=freeze is None and v.get("reverse") is True
+        result.append(dict(**trims,freeze=freeze,reverse=reverse,speed=speed,photo_seconds=seconds,included=v.get("included",True) is not False,light=normalize_light(v.get("light")),
                            texts=[normalize_text(t) for t in texts if isinstance(t,dict)] if isinstance(texts,list) else []))
     return result
 

@@ -1,5 +1,6 @@
 """Ripple sequence editor. Film trims use source frames, text spans use clip fractions."""
 from copy import deepcopy
+from uuid import uuid4
 from pathlib import Path
 import math
 import cv2 as cv
@@ -14,6 +15,24 @@ def bounds(style,count):
     end=int(style.get("end",0)) or count
     if count>0: end=min(end,count)
     return first,max(first+1,end) if end else 0
+
+def source_frame(style,count,offset=0):
+    if style.get("freeze") is not None: return style["freeze"]
+    a,b=bounds(style,count)
+    if style.get("reverse"):
+        if not b: raise ValueError("Brak długości filmu do odtwarzania wstecz.")
+        return max(a,b-1-offset)
+    return min(b-1,a+offset) if b else a+offset
+
+def cut_video(style,count,index):
+    a,b=bounds(style,count)
+    back=style.get("reverse")
+    cut=index+1 if back else index
+    if not a<cut<b: raise ValueError("Ustaw głowicę wewnątrz filmu.")
+    left,right=split_styles(style,((b-cut) if back else (cut-a))/(b-a))
+    if back: left["first"],right["end"]=cut,cut
+    else: left["end"],right["first"]=cut,cut
+    return left,right
 
 def split_styles(style,fraction):
     parts=[]
@@ -57,10 +76,11 @@ class Track(QWidget):
             p.setClipRect(r)
             p.fillRect(r,QColor("#225b72" if s.get("included",True) else "#41434a"))
             path=e.o.playlist[i]
-            thumb=e.info[path][2]
+            thumb=e.thumbs.get((path,s.get("freeze")),e.info[path][2])
             if thumb: p.drawPixmap(4+r.x(),28,thumb)
             p.setPen(QColor("white"))
-            p.drawText(r.x()+53,45,Path(path).name)
+            prefix="STOP • " if s.get("freeze") is not None else "◀ " if s.get("reverse") else ""
+            p.drawText(r.x()+53,45,prefix+Path(path).name)
             p.drawText(r.x()+53,65,f'{dur:.2f} s   {s.get("speed",1):g}×')
             p.setPen(QColor("#63ffd3" if i==e.o.queue.currentRow() else "#809bb0"))
             p.drawRect(r.adjusted(0,0,-1,-1))
@@ -142,6 +162,7 @@ class Timeline(QWidget):
         self.o=o
         self.is_photo=is_photo
         self.info={}
+        self.thumbs={}
         self.clips=[]
         self.position=0.
         layout=QVBoxLayout(self)
@@ -152,6 +173,15 @@ class Timeline(QWidget):
         bar.addWidget(self.clock)
         for name,fn in [("▶",o.play),("Ⅱ",o.pause),("Podziel",self.split),("Reset cięcia",self.reset),("Tekst",o.edit_text)]:
             bar.addWidget(o.button(name,fn))
+        edits=QHBoxLayout()
+        layout.addLayout(edits)
+        self.freeze_button=o.button("Stopklatka",self.freeze)
+        self.reverse_button=o.button("Wstecz",self.reverse)
+        self.reverse_button.setCheckable(True)
+        edits.addWidget(self.freeze_button)
+        edits.addWidget(o.button("Duplikuj",self.duplicate))
+        edits.addWidget(self.reverse_button)
+        edits.addStretch()
         self.speed=QDoubleSpinBox()
         self.speed.setRange(.1,8)
         self.speed.setSuffix(" ×")
@@ -197,7 +227,11 @@ class Timeline(QWidget):
         i=self.o.queue.currentRow()
         with QSignalBlocker(self.speed):
             valid=0<=i<len(self.o.playlist)
-            self.speed.setEnabled(valid and not self.is_photo(self.o.playlist[i]))
+            movie=valid and not self.o.is_still(i)
+            self.speed.setEnabled(movie)
+            self.reverse_button.setEnabled(movie)
+            self.reverse_button.setChecked(bool(movie and self.o.clip_styles[i].get("reverse")))
+            self.freeze_button.setEnabled(movie)
             self.speed.setValue(self.o.clip_styles[i].get("speed",1) if valid else 1)
         self.track.update()
 
@@ -210,7 +244,17 @@ class Timeline(QWidget):
             s=self.o.clip_styles[i]
             count,fps,_=self.probe(path)
             a,b=bounds(s,count)
-            dur=self.o.photo_duration(i) if self.is_photo(path) else ((b-a)/fps/s.get("speed",1) if b else 1.)
+            frozen=s.get("freeze")
+            if frozen is not None and (path,frozen) not in self.thumbs:
+                cap=cv.VideoCapture(path)
+                try:
+                    cap.set(cv.CAP_PROP_POS_FRAMES,frozen)
+                    ok,img=cap.read()
+                    if ok:
+                        data=cv.resize(img,(44,44))
+                        self.thumbs[path,frozen]=QPixmap.fromImage(QImage(data.data,44,44,132,QImage.Format_BGR888).copy())
+                finally: cap.release()
+            dur=self.o.photo_duration(i) if self.o.is_still(i) else ((b-a)/fps/s.get("speed",1) if b else 1.)
             self.clips.append((start,dur))
             start+=dur
             height=max(height,80+30*len(s["texts"]))
@@ -246,9 +290,9 @@ class Timeline(QWidget):
         o.finished=False
         o.still_elapsed=seconds
         if o.cap is not None:
-            a,b=bounds(o.clip_styles[i],int(o.cap.get(cv.CAP_PROP_FRAME_COUNT)))
-            target=a+int(seconds*o.fps*o.clip_styles[i].get("speed",1))
-            o.read_at(min(b-1,target) if b else target)
+            style=o.clip_styles[i]
+            offset=int(seconds*o.fps*style.get("speed",1))
+            o.read_at(source_frame(style,o.frame_count(),offset))
         self.mark()
         if o.H is not None:
             o.mode="media"
@@ -305,13 +349,14 @@ class Timeline(QWidget):
             o.clip_index=next((k for k,v in enumerate(o.clip_styles) if v is current),-1)
             o.refresh_queue(dest)
             return
-        elif self.is_photo(o.playlist[i]):
+        elif o.is_still(i):
             s["photo_seconds"]=max(1,min(3600,round(dur+edge*delta)))
         else:
             count,fps,_=self.info[o.playlist[i]]
             if not count: raise ValueError("Brak informacji o długości filmu.")
             a,b=bounds(s,count)
             n=round(delta*fps*s.get("speed",1))
+            if s.get("reverse"): edge,n=-edge,-n
             if edge<0: s["first"]=max(0,min(b-1,a+n))
             else: s["end"]=min(count,max(a+1,b+n))
         self.changed(i)
@@ -324,17 +369,69 @@ class Timeline(QWidget):
         dur=self.clips[i][1]
         pos=o.elapsed_clip()
         s=o.clip_styles[i]
-        if self.is_photo(o.playlist[i]):
+        if o.is_still(i):
             n=round(pos)
             if not 0<n<dur: return o.say("Ustaw głowicę przynajmniej sekundę od obu końców zdjęcia.")
             left,right=split_styles(s,n/dur)
             left["photo_seconds"],right["photo_seconds"]=n,dur-n
         else:
-            a,b=bounds(s,self.info[o.playlist[i]][0])
-            n=o.frame_index
-            if not a<n<b: return o.say("Kliknij linijkę czasu wewnątrz filmu.")
-            left,right=split_styles(s,(n-a)/(b-a))
-            left["end"],right["first"]=n,n
+            if o.elapsed_clip()<=0: return o.say("Ustaw głowicę wewnątrz filmu.")
+            left,right=cut_video(s,self.info[o.playlist[i]][0],o.frame_index)
         o.playlist.insert(i+1,o.playlist[i])
         o.clip_styles[i:i+1]=[left,right]
         self.changed(i+1)
+
+    def duplicate(self):
+        o=self.o
+        i=o.queue.currentRow()
+        if i<0: return
+        o.pause()
+        copy=deepcopy(o.clip_styles[i])
+        for t in copy["texts"]: t["link"]=uuid4().hex
+        o.playlist.insert(i+1,o.playlist[i])
+        o.clip_styles.insert(i+1,copy)
+        if o.clip_index>i: o.clip_index+=1
+        self.changed(i+1)
+
+    def reverse(self):
+        o=self.o
+        i=o.queue.currentRow()
+        if i<0 or o.is_still(i): return
+        if not self.info[o.playlist[i]][0]:
+            self.sync()
+            return o.say("Brak informacji o długości filmu.")
+        o.pause()
+        style=o.clip_styles[i]
+        style["reverse"]=not style.get("reverse")
+        self.changed(i)
+
+    def freeze(self):
+        o=self.o
+        o.pause()
+        i=o.clip_index
+        if i<0 or i!=o.queue.currentRow() or o.is_still(i):
+            return o.say("Kliknij linijkę czasu nad klatką filmu.")
+        style=o.clip_styles[i]
+        n=o.frame_index
+        count=o.frame_count()
+        a,b=bounds(style,count)
+        if not a<=n<b: raise ValueError("Nie można ustalić klatki źródłowej.")
+        progress=(b-1-n if style.get("reverse") else n-a)/(b-a)
+        frozen=deepcopy(style)
+        frozen.update(freeze=n,reverse=False,first=0,end=0,speed=1.,photo_seconds=o.still_seconds.value())
+        frozen["texts"]=[]
+        for t in style["texts"]:
+            lo,hi=t.get("span",[0,1])
+            if lo<=progress<hi:
+                frozen["texts"].append(dict(deepcopy(t),link=uuid4().hex,span=[0,1],enter="none",exit="none"))
+        if n==source_frame(style,count):
+            parts=[frozen,style]
+            selected=i
+        else:
+            left,right=cut_video(style,count,n)
+            parts=[left,frozen,right]
+            selected=i+1
+        o.playlist[i:i+1]=[o.playlist[i]]*len(parts)
+        o.clip_styles[i:i+1]=parts
+        self.changed(selected)
+        o.say(f"Stopklatka {n+1}. Ustaw czas tak jak dla zdjęcia.")
