@@ -49,3 +49,7 @@ The application now starts with one independent tab per external monitor/project
 - Set the actual projector raster if OS-reported logical geometry times device pixel ratio differs from it. Disable mirroring and keep the controller on a different display.
 - Shared-clock playback is best effort, not frame-locked/genlocked. Independent videos may have different durations and loop independently. Overlapping projection edge blending, multi-output project bundles and a shared panoramic canvas are not implemented. CPU decoding and warping limit concurrent resolution/frame rate.
 
+
+## Calibration troubleshooting (0.2.1)
+
+Select four corners on the unlit reference before calibration. The app guides you to the missing selection and shows point counts. If the camera moved, select corresponding corners on the calibration photo too. Use **Użyj całego kadru** only for a photo cropped precisely to the target. Detection combines native grayscale, local contrast enhancement and alternate threshold windows. Only complete markers inside one planar target are used; a minimum of three well-distributed markers is required. Do not mix markers from the door leaf, lintel and recessed side walls. Dim ambient lighting, avoid clipped highlights, use a tripod and retake the photo after any change to the grid or projector. The reported RMS is not a guarantee of absolute registration accuracy.

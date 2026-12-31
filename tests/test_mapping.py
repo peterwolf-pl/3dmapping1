@@ -22,6 +22,21 @@ class MappingTests(unittest.TestCase):
         np.testing.assert_array_equal(warp(frame,H,(100,80)),frame)
         np.testing.assert_array_equal(rectify(frame,q,(100,80)),frame)
 
+    def test_missing_and_partial_corners(self):
+        for points in ([],[[0,0]],[[0,0],[100,0],[100,100]],[[0,0]]*5):
+            with self.subTest(points=points):
+                with self.assertRaisesRegex(ValueError,"4 narożniki"):
+                    quad(points)
+
+    def test_low_contrast_calibration(self):
+        img,known=pattern(1280,720)
+        # Simulated illuminated surface with ambient light and gradual shading.
+        shade=np.linspace(.25,.55,1280,dtype=np.float32)[None,:,None]
+        photo=np.clip(img.astype(np.float32)*shade+65,0,255).astype(np.uint8)
+        H,stats=estimate(photo,known,rectangle(1280,720))
+        self.assertGreaterEqual(stats["inlier_markers"],20)
+        self.assertLess(stats["rms"],3)
+
     def test_bad_quad(self):
         with self.assertRaises(ValueError): quad([[0,0],[100,100],[100,0],[0,100]])
 

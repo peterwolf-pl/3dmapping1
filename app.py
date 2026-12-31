@@ -8,7 +8,7 @@ from PySide6.QtGui import QImage, QPainter, QColor, QPen, QPolygonF
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QApplication,QWidget,QMainWindow,QLabel,QPushButton,QComboBox,
     QSpinBox,QHBoxLayout,QVBoxLayout,QGridLayout,QFileDialog,QMessageBox,QTabWidget,QCheckBox)
-from mapping import pattern,quad,rectangle,estimate,rectified_size,rectify,output_matrix,warp,overlay,project
+from mapping import pattern,quad,rectangle,estimate,rectified_size,rectify,output_matrix,warp,overlay,project,detect
 
 def read_image(path):
     im=cv.imread(str(path),cv.IMREAD_COLOR)
@@ -105,8 +105,8 @@ class Studio(QMainWindow):
         self.out.escape_requested.connect(self.close_output)
         self.ref_view=View(True); self.cal_view=View(True)
         self.preview=View(); self.asset=View()
-        self.ref_view.changed.connect(self.invalidate)
-        self.cal_view.changed.connect(self.invalidate)
+        self.ref_view.changed.connect(self.points_changed)
+        self.cal_view.changed.connect(self.points_changed)
         self.screen=QComboBox()
         for i,s in enumerate(QApplication.screens()):
             g=s.geometry(); self.screen.addItem(f"{i+1}: {s.name()} | {g.width()} x {g.height()}",s.name())
@@ -143,7 +143,7 @@ class Studio(QMainWindow):
         for title,fn in [("Otwórz projektor",self.open_output),("Wyświetl markery",self.show_pattern),("Blackout",self.black),("Zamknij projektor",self.close_output),("Identyfikuj",self.identify)]:
             bar.addWidget(self.button(title,fn))
         bar=QHBoxLayout(); root.addLayout(bar)
-        for title,fn in [("Wczytaj zdjęcie drzwi",self.load_ref),("Wczytaj zdjęcie kalibracji",self.load_cal),("Reset punktów",self.reset_points),("Oblicz kalibrację",self.calibrate),("Test obrysu",self.test_outline)]:
+        for title,fn in [("Wczytaj zdjęcie drzwi",self.load_ref),("Wczytaj zdjęcie kalibracji",self.load_cal),("Reset punktów",self.reset_points),("Użyj całego kadru",self.full_frame),("Oblicz kalibrację",self.calibrate),("Test obrysu",self.test_outline)]:
             bar.addWidget(self.button(title,fn))
         root.addWidget(self.same)
         root.addWidget(QLabel("Zaznacz 4 narożniki: lewy górny, prawy górny, prawy dolny, lewy dolny. Prawy klik cofa."))
@@ -248,20 +248,42 @@ class Studio(QMainWindow):
         _,self.known=pattern(*self.resolution(),self.cols.value(),self.rows.value())
         self.cal_view.set_frame(overlay(self.cal,self.known)); self.cal_view.points=[]; self.cal_view.update()
         self.invalidate(); self.tabs.setCurrentWidget(self.cal_view)
-        self.say("Wykryte markery oznaczono na zielono. Jeśli aparat się przesunął, odznacz opcję stałego kadru i wskaż te same narożniki.")
+        count=len(detect(self.cal).keys() & self.known.keys())
+        self.say(f"Wykryto {count} markerów w całym kadrze. Zaznacz obrys drzwi na referencji (4 punkty). Jeśli aparat się przesunął, odznacz stały kadr i zaznacz też 4 odpowiadające narożniki kalibracji.")
+    def points_changed(self):
+        self.invalidate()
+        nr,nc=len(self.ref_view.points),len(self.cal_view.points)
+        self.say(f"Narożniki: referencja {nr}/4 | kalibracja {nc}/4. Kolejność: LG, PG, PD, LD.")
+    def full_frame(self):
+        v=self.tabs.currentWidget()
+        if v not in (self.ref_view,self.cal_view) or v.img is None:
+            raise ValueError("Otwórz zakładkę ze zdjęciem referencyjnym lub kalibracyjnym.")
+        if QMessageBox.question(self,"Cały kadr","Użyć całego zdjęcia jako powierzchni? Tylko jeśli zdjęcie jest dokładnie przycięte do obiektu.")!=QMessageBox.StandardButton.Yes:
+            return
+        v.points=rectangle(v.img.width(),v.img.height()).tolist()
+        v.update(); v.changed.emit()
     def reset_points(self):
         v=self.tabs.currentWidget()
         if isinstance(v,View) and v.editable: v.clear()
     def calibrate(self):
         self.invalidate()
         if self.ref is None or self.cal is None: raise ValueError("Wczytaj oba zdjęcia.")
+        if len(self.ref_view.points)!=4:
+            self.tabs.setCurrentWidget(self.ref_view)
+            raise ValueError(f"Zdjęcie referencyjne: {len(self.ref_view.points)}/4 narożników. Kliknij kolejno lewy górny, prawy górny, prawy dolny i lewy dolny narożnik drzwi.")
+        self.tabs.setCurrentWidget(self.ref_view)
         rq=quad(self.ref_view.points)
-        if len(self.cal_view.points)==4: cq=quad(self.cal_view.points)
-        elif len(self.cal_view.points)!=0: raise ValueError("Dokończ zaznaczanie 4 narożników na zdjęciu kalibracyjnym.")
-        elif self.same.isChecked() and self.ref.shape[:2]==self.cal.shape[:2]: cq=rq.copy()
-        else: raise ValueError("Wskaż cztery narożniki obiektu na zdjęciu kalibracyjnym.")
+        if len(self.cal_view.points)==4:
+            self.tabs.setCurrentWidget(self.cal_view)
+            cq=quad(self.cal_view.points)
+        elif len(self.cal_view.points)==0 and self.same.isChecked() and self.ref.shape[:2]==self.cal.shape[:2]:
+            cq=rq.copy()
+        else:
+            self.tabs.setCurrentWidget(self.cal_view)
+            raise ValueError(f"Zdjęcie kalibracyjne: {len(self.cal_view.points)}/4 narożników. Zaznacz te same cztery punkty co na referencji.")
         self.size=self.resolution()
         _,self.known=pattern(*self.size,self.cols.value(),self.rows.value())
+        self.tabs.setCurrentWidget(self.cal_view)
         H,stats=estimate(self.cal,self.known,cq)
         mapped=project(cq,H)
         if not cv.isContourConvex(mapped.astype(np.float32)) or np.any(mapped < -2) or np.any(mapped[:,0]>self.size[0]+1) or np.any(mapped[:,1]>self.size[1]+1):
